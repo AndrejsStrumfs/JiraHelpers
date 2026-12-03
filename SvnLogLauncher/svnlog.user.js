@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jira to SVN log
 // @namespace    svnlog-launcher
-// @version      1.6
+// @version      1.7
 // @description  Jira Cloud issue pages: "SVN log" (TortoiseSVN log filtered by the ticket key), "Commit" (TortoiseSVN commit dialog prefilled with "#KEY" + ticket title) for the working copy picked in a drop-down, and "Copy" (ticket key to the clipboard); the box can be dragged by the strip on its left and the working copy list is edited with the "wc" button; updates come from GitHub (an "Update" link appears when a newer version exists); needs the svnlog: protocol from install.ps1
 // @match        https://vismahorizon.atlassian.net/*
 // @homepageURL  https://github.com/AndrejsStrumfs/JiraHelpers
@@ -34,6 +34,9 @@
   const STORE_KEY = 'svnlog.workingCopy';
   const POS_KEY = 'svnlog.position';
   const LIST_KEY = 'svnlog.workingCopyList';
+  // Launcher version this script needs (svnlog.ps1 has $LauncherVersion). It is sent with every link; a launcher
+  // that is older offers its user an update. Raise it together with $LauncherVersion when the launcher files change.
+  const NEEDS_LAUNCHER = 1;
 
   // Issue key of the issue that is currently open: full issue page, or a board/backlog side panel.
   // Jira Cloud URL forms: /browse/HOR-1, /jira/software/c/projects/HOR/issues/HOR-1, ...?selectedIssue=HOR-1
@@ -175,7 +178,7 @@
     commitBtn.textContent = 'Commit...';
     let title = '';
     try { title = await ticketTitle(key); } finally { commitBtn.textContent = 'Commit'; }
-    location.href = 'svnlog:' + key + '?action=commit&title=' + encodeURIComponent(title) + wcParam('&');
+    location.href = launchUrl(key, { action: 'commit', title: title });
   };
   buttons.appendChild(commitBtn);
 
@@ -255,9 +258,14 @@
   selectRow.appendChild(wcBtn);
   body.appendChild(selectRow);
 
-  // Link part that names the chosen working copy ('' only when the list is empty: the buttons then open the editor instead).
-  function wcParam(prefix) {
-    return select.value ? prefix + 'path=' + encodeURIComponent(select.value) : '';
+  // Link to the launcher: the given parameters plus the chosen working copy (path=, left out only when the list is empty:
+  // the buttons then open the editor instead) and the launcher version this script needs (lv=).
+  function launchUrl(key, params) {
+    const parts = [];
+    for (const k of Object.keys(params)) parts.push(k + '=' + encodeURIComponent(params[k]));
+    if (select.value) parts.push('path=' + encodeURIComponent(select.value));
+    parts.push('lv=' + NEEDS_LAUNCHER);
+    return 'svnlog:' + key + '?' + parts.join('&');
   }
 
   // ---- Working copy editor --------------------------------------------------------------------------
@@ -529,7 +537,7 @@
   function refresh() {
     const key = currentIssueKey();
     if (!key) { box.style.display = 'none'; return; }
-    logLink.href = 'svnlog:' + key + wcParam('?');
+    logLink.href = launchUrl(key, {});
     select.title = 'Working copy used by the buttons: ' + select.value;
     box.style.display = 'flex';
     place();

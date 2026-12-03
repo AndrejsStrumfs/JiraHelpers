@@ -4,7 +4,7 @@
 #>
 $ErrorActionPreference = 'Stop'
 
-$files = 'setup.cmd', 'setup.ps1', 'svnlog.ps1', 'install.ps1', 'uninstall.ps1', 'svnlog.user.js', 'README.md'
+$files = 'setup.cmd', 'setup.ps1', 'update.cmd', 'svnlog.ps1', 'install.ps1', 'uninstall.ps1', 'svnlog.user.js', 'README.md'
 
 $out = Join-Path $PSScriptRoot 'dist'
 New-Item -ItemType Directory -Force -Path $out | Out-Null

@@ -21,6 +21,7 @@ Jira page --(link svnlog:HOR-181966)--> Windows --> svnlog.ps1 --> TortoiseProc 
 | `svnlog.ps1` | Handler for the `svnlog:` protocol. Validates the link, then starts TortoiseProc. `-DryRun` prints the command instead. |
 | `install.ps1` / `uninstall.ps1` | Register / remove the `svnlog:` protocol for the current user (HKCU, no admin). |
 | `setup.cmd` / `setup.ps1` | One-time setup: checks TortoiseSVN, copies the launcher to `%LOCALAPPDATA%\SvnLogLauncher\app`, runs `install.ps1`, opens the userscript's install address in Chrome. |
+| `update.cmd` | Launcher update: runs `setup.ps1 -FromGitHub`, which downloads the newest launcher files from GitHub into the same folder and registers the protocol again. Offered automatically when the Jira script needs a newer launcher. |
 | `pack.ps1` | Optional: zips the files into `dist\SvnLogLauncher.zip` for handing over without GitHub. |
 | `svnlog.user.js` | Userscript: adds a small box (bottom-left) on Jira issue pages and boards with three buttons, "SVN log", "Commit" and "Copy" (puts the ticket key, e.g. `HOR-181966`, on the clipboard; no launcher involved), and a drop-down below them to pick the local working copy the first two act on. The box can be moved by dragging the dotted strip on its left edge (double-click the strip to put it back in the bottom-left corner); the position is remembered in the browser. The small "wc" button next to the drop-down opens an editor to add, edit and remove working copies; that list is kept in the browser (`WORKING_COPIES` in the script is only the starting list). A green "Update" link appears at the bottom of the box when a newer version is on GitHub. The launcher has no list or settings file of its own. |
 
@@ -43,10 +44,17 @@ The script is set up for `https://vismahorizon.atlassian.net`; edit the `@match`
 ## Updates
 
 - **Userscript:** Tampermonkey checks the GitHub address by itself (`@updateURL`; once a day by default, and the Tampermonkey dashboard has "Check for userscript updates"). In addition the box shows a green "Update to vX" link when the version on GitHub is newer.
-  The link opens the file, Tampermonkey's install page appears, press Update. The check reads only the `@version` line, at most every 6 hours, through Tampermonkey (`GM_xmlhttpRequest`, `@connect raw.githubusercontent.com`; Tampermonkey asks once to allow the connection).
+  The link opens the file, Tampermonkey's install page appears, press Update. The check reads only the `@version` line, at most every 6 hours, through Tampermonkey (`GM_xmlhttpRequest`; `@connect raw.githubusercontent.com` should keep Tampermonkey from asking, allow the connection if it does).
   A newer version is only recognised when `@version` in the script is higher.
-- **Launcher files** (`svnlog.ps1`, `install.ps1`, ...): not updated automatically. Get the new files from GitHub and run `setup.cmd` again.
-- **Publishing a change:** edit the script, raise its `@version`, commit and push to the `main` branch of the repository.
+- **Launcher files** (`svnlog.ps1`, `install.ps1`, ...): every link the userscript sends carries `lv=<n>`, the launcher version it needs, and `svnlog.ps1` knows its own (`$LauncherVersion`).
+  When the script needs a newer one, the next click on "SVN log" or "Commit" shows "Update now?". Yes opens a window that runs `update.cmd`
+  (downloads the new files from GitHub, registers the protocol again); click the button in Jira again when it has finished. No carries on with the current launcher and asks again after a day.
+  You can also run `%LOCALAPPDATA%\SvnLogLauncher\app\update.cmd` yourself at any time.
+  `update.cmd` only downloads the fixed file list from the fixed GitHub address, and copies nothing unless every file arrived and each `.ps1` file parses as PowerShell.
+  It does run downloaded code on the PC, so whoever can push to the repository controls what colleagues run: keep that GitHub account protected (two-factor sign-in).
+- **Publishing a change:** edit the files, raise `@version` of the script, commit and push to the `main` branch of the repository.
+  If the launcher files changed in a way colleagues must get, also raise `$LauncherVersion` in `svnlog.ps1` and `NEEDS_LAUNCHER` in the script to the same new number.
+  Launchers installed before this mechanism existed ignore `lv=` and are never asked; they need one manual `setup.cmd` run.
 
 ## Sharing with colleagues
 
@@ -62,6 +70,7 @@ Without GitHub, `.\pack.ps1` makes `dist\SvnLogLauncher.zip`; unzip it and run `
   local drive and inside an SVN working copy (this folder or one of its parents contains `.svn`); UNC paths and anything else are refused.
 - `svnlog:HOR-181966?action=commit&path=<url-encoded folder>&title=<url-encoded title>` opens the commit window of that folder.
 - A link without `path=` is refused with an error message.
+- `&lv=<n>` (any order) is the launcher version the script needs; see "Updates".
 
 The key must match `[A-Za-z][A-Za-z0-9]{1,9}-[0-9]{1,9}`; anything else is rejected, so a crafted link cannot
 inject arguments into the TortoiseProc command line.
@@ -105,4 +114,5 @@ None of this has been run against the live Jira Cloud page (it is blocked in the
 - The handler has not been run since `config.json` and `wc=` were removed (`path=` is now required); `.\svnlog.ps1 "svnlog:HOR-181966?path=C%3A%5CProjects%5CFTG_SQL%5CSource_690" -DryRun` shows what it would open.
 - The "Copy" button, the drag strip (the box starts at the bottom-left corner; drag it away if it covers something in the Jira Cloud layout) and the "wc" editor have not been run.
 - The update check and the switch of the script from `@grant none` to `GM_xmlhttpRequest` (the script now runs in Tampermonkey's sandbox) have not been run. The Update link, the GitHub address and `setup.ps1` opening it are untested; the raw address does not exist until the files are pushed to the repository.
+- The launcher update (the `lv=` check and "Update now?" dialog in `svnlog.ps1`, `update.cmd`, `setup.ps1 -FromGitHub`) has not been run. Unknown until tried: whether the update window is visible when started from the hidden handler, and whether `setup.ps1` can replace itself while running. `.\svnlog.ps1 "svnlog:HOR-181966?path=C%3A%5CProjects%5CFTG_SQL%5CSource&lv=9" -DryRun` shows the offer without any dialog.
 - `setup.ps1` and `setup.cmd` have never been run (running setup on the author's machine would re-register the protocol of the working install).
