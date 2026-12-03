@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jira to SVN log
 // @namespace    svnlog-launcher
-// @version      1.9
+// @version      1.11
 // @description  Jira Cloud issue pages: "SVN log" (TortoiseSVN log filtered by the ticket key), "Commit" (TortoiseSVN commit dialog prefilled with "#KEY" + ticket title) for the working copy picked in a drop-down, and "Copy" (ticket key to the clipboard); the box can be dragged by the strip on its left and the working copy list is edited with the "wc" button; updates come from GitHub (an "Update" link appears when a newer version exists); needs the svnlog: protocol from install.ps1
 // @match        https://vismahorizon.atlassian.net/*
 // @homepageURL  https://github.com/AndrejsStrumfs/JiraHelpers
@@ -469,10 +469,32 @@
   updateLink.href = UPDATE_URL;
   updateLink.target = '_blank';
   updateLink.rel = 'noopener';
+  // A solid green button inside a pale green strip, so it reads as something to press.
   updateLink.style.cssText =
-    'display:none;padding:6px 8px;border-top:1px solid #c1c7d0;text-align:center;font-weight:600;' +
-    'color:#006644;background:#e3fcef;text-decoration:none;cursor:pointer;';
-  body.appendChild(updateLink);
+    'display:block;padding:7px 10px;border-radius:3px;text-align:center;font-weight:600;white-space:nowrap;' +
+    'color:#fff;background:#00875a;text-decoration:none;cursor:pointer;';
+  updateLink.onmouseenter = () => { updateLink.style.background = '#006644'; };
+  updateLink.onmouseleave = () => { updateLink.style.background = '#00875a'; };
+  const updateRow = document.createElement('div');
+  updateRow.style.cssText = 'display:none;padding:6px;border-top:1px solid #c1c7d0;background:#e3fcef;';
+  const updateHint = document.createElement('div');
+  updateHint.textContent = 'Press Update in the new tab, then reload this page.';
+  updateHint.style.cssText = 'display:none;margin-top:5px;font-size:11px;line-height:1.3;color:#006644;text-align:center;';
+  updateRow.appendChild(updateLink);
+  updateRow.appendChild(updateHint);
+  body.appendChild(updateRow);
+
+  // The page keeps running the old script until it is reloaded, and this script cannot see when Tampermonkey has
+  // installed the new one. So the first click opens the install page (default action of the link) and turns the button
+  // into "Reload page"; the second click reloads once the user has pressed Update there.
+  let awaitingReload = false;
+  updateLink.onclick = (e) => {
+    if (awaitingReload) { e.preventDefault(); location.reload(); return; }
+    awaitingReload = true;
+    updateLink.textContent = 'Reload page';
+    updateLink.title = 'Click after you pressed Update in the Tampermonkey tab: reloads this page so the new version runs.';
+    updateHint.style.display = 'block';
+  };
 
   function isNewer(remote, own) {
     const a = remote.split('.').map(Number);
@@ -487,11 +509,13 @@
 
   function showUpdate(remote) {
     if (remote && OWN_VERSION && isNewer(remote, OWN_VERSION)) {
-      updateLink.textContent = 'Update to v' + remote;
-      updateLink.title = 'A newer version is on GitHub (this one is v' + OWN_VERSION + '). Opens the install page of Tampermonkey; press Update there.';
-      updateLink.style.display = 'block';
+      if (!awaitingReload) {   // after the click the button stays "Reload page"
+        updateLink.textContent = 'Update to v' + remote;
+        updateLink.title = 'A newer version is on GitHub (this one is v' + OWN_VERSION + '). Opens the install page of Tampermonkey; press Update there.';
+      }
+      updateRow.style.display = 'block';
     } else {
-      updateLink.style.display = 'none';
+      updateRow.style.display = 'none';
     }
   }
 
