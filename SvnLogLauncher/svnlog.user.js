@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jira to SVN log
 // @namespace    svnlog-launcher
-// @version      1.7
+// @version      1.8
 // @description  Jira Cloud issue pages: "SVN log" (TortoiseSVN log filtered by the ticket key), "Commit" (TortoiseSVN commit dialog prefilled with "#KEY" + ticket title) for the working copy picked in a drop-down, and "Copy" (ticket key to the clipboard); the box can be dragged by the strip on its left and the working copy list is edited with the "wc" button; updates come from GitHub (an "Update" link appears when a newer version exists); needs the svnlog: protocol from install.ps1
 // @match        https://vismahorizon.atlassian.net/*
 // @homepageURL  https://github.com/AndrejsStrumfs/JiraHelpers
@@ -291,16 +291,17 @@
   function openEditor() {
     if (document.getElementById('svnlog-editor')) return;
 
-    const back = document.createElement('div');
-    back.id = 'svnlog-editor';
-    back.style.cssText =
-      'position:fixed;top:0;left:0;right:0;bottom:0;z-index:2147483001;display:flex;align-items:center;' +
-      'justify-content:center;background:rgba(9,30,66,.45);font:12px/1.4 ' + FONT + ';';
-    const dlg = document.createElement('div');
+    // A modal <dialog> (top layer) instead of a plain div: Jira's own modal windows (an issue opened from a board)
+    // lock the keyboard focus inside themselves and pull it back from anything outside, which made the inputs
+    // here impossible to type into. showModal() makes the rest of the page inert, so nothing can steal the focus.
+    const dlg = document.createElement('dialog');
+    dlg.id = 'svnlog-editor';
     dlg.style.cssText =
-      'box-sizing:border-box;width:min(680px,94vw);max-height:90vh;overflow:auto;padding:16px;background:#fff;' +
-      'color:#172b4d;border-radius:4px;box-shadow:0 8px 24px rgba(9,30,66,.4);';
-    back.appendChild(dlg);
+      'box-sizing:border-box;width:min(680px,94vw);max-height:90vh;overflow:auto;margin:auto;padding:16px;border:0;' +
+      'background:#fff;color:#172b4d;font:12px/1.4 ' + FONT + ';border-radius:4px;box-shadow:0 8px 24px rgba(9,30,66,.4);';
+    const backdropCss = document.createElement('style');
+    backdropCss.textContent = '#svnlog-editor::backdrop{background:rgba(9,30,66,.45);}';
+    dlg.appendChild(backdropCss);
 
     const head = document.createElement('div');
     head.textContent = 'Working copies';
@@ -358,7 +359,7 @@
     bar.appendChild(cancelBtn);
     bar.appendChild(saveBtn);
 
-    function close() { back.remove(); }
+    function close() { dlg.close(); dlg.remove(); }
 
     function save() {
       const list = [];
@@ -399,6 +400,7 @@
       if (e.key === 'Escape') close();
       else if (e.key === 'Enter' && e.target.tagName === 'INPUT') save();
     });
+    dlg.addEventListener('cancel', (e) => { e.preventDefault(); close(); });
     dlg.addEventListener('keyup', (e) => e.stopPropagation());
     dlg.addEventListener('keypress', (e) => e.stopPropagation());
 
@@ -410,7 +412,8 @@
 
     fillRows(workingCopies);
     if (!rowsEl.children.length) addRow('', '');
-    document.body.appendChild(back);
+    document.body.appendChild(dlg);
+    dlg.showModal();
     const first = rowsEl.querySelector('input');
     if (first) first.focus();
   }
