@@ -1,0 +1,544 @@
+// ==UserScript==
+// @name         Jira to SVN log
+// @namespace    svnlog-launcher
+// @version      1.6
+// @description  Jira Cloud issue pages: "SVN log" (TortoiseSVN log filtered by the ticket key), "Commit" (TortoiseSVN commit dialog prefilled with "#KEY" + ticket title) for the working copy picked in a drop-down, and "Copy" (ticket key to the clipboard); the box can be dragged by the strip on its left and the working copy list is edited with the "wc" button; updates come from GitHub (an "Update" link appears when a newer version exists); needs the svnlog: protocol from install.ps1
+// @match        https://vismahorizon.atlassian.net/*
+// @homepageURL  https://github.com/AndrejsStrumfs/JiraHelpers
+// @downloadURL  https://raw.githubusercontent.com/AndrejsStrumfs/JiraHelpers/main/SvnLogLauncher/svnlog.user.js
+// @updateURL    https://raw.githubusercontent.com/AndrejsStrumfs/JiraHelpers/main/SvnLogLauncher/svnlog.user.js
+// @grant        GM_xmlhttpRequest
+// @connect      raw.githubusercontent.com
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  // ---- Settings -------------------------------------------------------------------------------------
+  // STARTING list of local working copies for the drop-down below the buttons (the first one is selected first).
+  // It is only used until you save your own list with the "wc" button in the box; that list is kept in the
+  // browser, wins over this one and is not touched when this script is updated.
+  // `path` must be a folder on a local drive inside an SVN working copy (a sub-folder is fine too);
+  // remember the doubled backslashes. `label` is only what the drop-down shows.
+  const WORKING_COPIES = [
+    { label: 'Source (trunk)', path: 'C:\\Projects\\FTG_SQL\\Source' },
+    { label: 'Source_690',     path: 'C:\\Projects\\FTG_SQL\\Source_690' },
+    { label: 'Source_685',     path: 'C:\\Projects\\FTG_SQL\\Source_685' },
+    { label: 'upgrade',        path: 'C:\\Projects\\FTG_SQL\\upgrade' },
+    { label: 'tools',          path: 'C:\\Projects\\FTG_SQL\\tools' },
+  ];
+  // ---------------------------------------------------------------------------------------------------
+
+  const KEY_RE = /^[A-Z][A-Z0-9]+-\d+$/i;
+  const STORE_KEY = 'svnlog.workingCopy';
+  const POS_KEY = 'svnlog.position';
+  const LIST_KEY = 'svnlog.workingCopyList';
+
+  // Issue key of the issue that is currently open: full issue page, or a board/backlog side panel.
+  // Jira Cloud URL forms: /browse/HOR-1, /jira/software/c/projects/HOR/issues/HOR-1, ...?selectedIssue=HOR-1
+  function currentIssueKey() {
+    const url = new URL(location.href);
+
+    const m = url.pathname.match(/\/(?:browse|issues)\/([A-Z][A-Z0-9]+-\d+)/i);
+    if (m) return m[1].toUpperCase();
+
+    for (const name of ['selectedIssue', 'issueKey', 'issue']) {
+      const v = url.searchParams.get(name);
+      if (v && KEY_RE.test(v)) return v.toUpperCase();
+    }
+
+    const meta = document.querySelector('meta[name="ajs-issue-key"]');
+    if (meta && meta.content && KEY_RE.test(meta.content)) return meta.content.toUpperCase();
+
+    return null;
+  }
+
+  // Ticket title: asked from Jira's REST API with the page's own login (no token needed),
+  // falling back to the heading shown on the page.
+  async function ticketTitle(key) {
+    try {
+      const r = await fetch('/rest/api/2/issue/' + encodeURIComponent(key) + '?fields=summary',
+        { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+      if (r.ok) {
+        const j = await r.json();
+        if (j && j.fields && j.fields.summary) return String(j.fields.summary).trim();
+      }
+    } catch (e) {
+      console.warn('svnlog: could not read the ticket title from the REST API', e);
+    }
+    const h = document.querySelector('h1[data-testid$="summary.heading"], #summary-val');
+    return h ? h.textContent.trim() : '';
+  }
+
+  // The working copy list: the one saved with the "wc" button (kept in this browser's localStorage for the Jira site),
+  // otherwise the starting list at the top of the script.
+  function loadList() {
+    try {
+      const raw = localStorage.getItem(LIST_KEY);
+      if (raw !== null) {
+        const a = JSON.parse(raw);
+        if (Array.isArray(a) && a.every((w) => w && typeof w.label === 'string' && typeof w.path === 'string' && w.path)) {
+          return a.map((w) => ({ label: w.label, path: w.path }));
+        }
+      }
+    } catch (e) { /* storage blocked or unreadable: use the starting list */ }
+    return WORKING_COPIES.map((w) => ({ label: w.label, path: w.path }));
+  }
+
+  function saveList(list) {
+    try { localStorage.setItem(LIST_KEY, JSON.stringify(list)); } catch (e) { /* ignore */ }
+  }
+
+  let workingCopies = loadList();
+
+  // The remembered choice lives in this browser's localStorage for the Jira site; anything unknown falls back to the first entry.
+  function loadSelectedPath() {
+    try {
+      const v = localStorage.getItem(STORE_KEY);
+      if (workingCopies.some((w) => w.path === v)) return v;
+    } catch (e) { /* storage blocked: just use the default */ }
+    return workingCopies.length ? workingCopies[0].path : '';
+  }
+
+  function saveSelectedPath(p) {
+    try { localStorage.setItem(STORE_KEY, p); } catch (e) { /* ignore */ }
+  }
+
+  // Where the box was dragged to ({x, y} in window pixels); null = the default place, the bottom-left corner.
+  function loadPos() {
+    try {
+      const p = JSON.parse(localStorage.getItem(POS_KEY));
+      if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) return { x: p.x, y: p.y };
+    } catch (e) { /* storage blocked or unreadable: use the default place */ }
+    return null;
+  }
+
+  function savePos(p) {
+    try {
+      if (p) localStorage.setItem(POS_KEY, JSON.stringify(p)); else localStorage.removeItem(POS_KEY);
+    } catch (e) { /* ignore */ }
+  }
+
+  // ---- UI -------------------------------------------------------------------------------------------
+  const BUTTON_CSS =
+    'flex:1;padding:7px 10px;color:#0052cc;text-decoration:none;cursor:pointer;text-align:center;white-space:nowrap;';
+
+  const box = document.createElement('div');
+  box.style.cssText =
+    'position:fixed;left:12px;bottom:12px;z-index:2147483000;display:none;' +
+    'font:12px/1 -apple-system,Segoe UI,Arial,sans-serif;background:#fff;color:#172b4d;' +
+    'border:1px solid #c1c7d0;border-radius:4px;box-shadow:0 1px 4px rgba(9,30,66,.25);overflow:hidden;';
+
+  // Grip strip on the left edge: drag it to move the whole box, double-click it to put the box back in the corner.
+  const grip = document.createElement('div');
+  grip.title = 'Drag to move, double-click to reset the position';
+  grip.style.cssText =
+    'flex:none;width:12px;cursor:grab;touch-action:none;user-select:none;' +
+    'background-color:#f4f5f7;border-right:1px solid #c1c7d0;' +
+    'background-image:radial-gradient(#97a0af 1px,transparent 1.5px);background-size:4px 4px;background-position:center;';
+  box.appendChild(grip);
+
+  const body = document.createElement('div');
+  body.style.cssText = 'flex:1;min-width:0;';
+  box.appendChild(body);
+
+  const buttons = document.createElement('div');
+  buttons.style.cssText = 'display:flex;';
+  body.appendChild(buttons);
+
+  function hover(el) {
+    el.onmouseenter = () => { el.style.background = '#ebecf0'; };
+    el.onmouseleave = () => { el.style.background = ''; };
+  }
+
+  // "SVN log": a real link, its href is kept up to date by refresh().
+  const logLink = document.createElement('a');
+  logLink.textContent = 'SVN log';
+  logLink.title = 'TortoiseSVN log of the selected working copy, filtered by this ticket';
+  logLink.style.cssText = BUTTON_CSS + 'font-weight:600;';
+  hover(logLink);
+  // With an empty working copy list there is nothing to open: show the editor instead.
+  logLink.onclick = (e) => { if (!select.value) { e.preventDefault(); openEditor(); } };
+  buttons.appendChild(logLink);
+
+  // "Commit": TortoiseSVN commit dialog with the message  "#KEY" + new line + ticket title.
+  const commitBtn = document.createElement('a');
+  commitBtn.textContent = 'Commit';
+  commitBtn.title = 'Open the TortoiseSVN commit dialog of the selected working copy with the message "#KEY" and the ticket title';
+  commitBtn.style.cssText = BUTTON_CSS + 'border-left:1px solid #c1c7d0;font-weight:600;';
+  hover(commitBtn);
+  commitBtn.onclick = async () => {
+    const key = currentIssueKey();
+    if (!key) return;
+    if (!select.value) { openEditor(); return; }
+    commitBtn.textContent = 'Commit...';
+    let title = '';
+    try { title = await ticketTitle(key); } finally { commitBtn.textContent = 'Commit'; }
+    location.href = 'svnlog:' + key + '?action=commit&title=' + encodeURIComponent(title) + wcParam('&');
+  };
+  buttons.appendChild(commitBtn);
+
+  // "Copy": puts the ticket key (e.g. HOR-181966) on the clipboard.
+  const copyBtn = document.createElement('a');
+  copyBtn.textContent = 'Copy';
+  copyBtn.title = 'Copy the ticket number to the clipboard';
+  copyBtn.style.cssText = BUTTON_CSS + 'border-left:1px solid #c1c7d0;font-weight:600;';
+  hover(copyBtn);
+  copyBtn.onclick = async () => {
+    const key = currentIssueKey();
+    if (!key) return;
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(key);
+      ok = true;
+    } catch (e) {
+      // Clipboard API refused (permissions policy, old browser): fall back to a hidden text field.
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = key;
+        ta.style.cssText = 'position:fixed;left:-1000px;top:0;opacity:0;';
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand('copy');
+        ta.remove();
+      } catch (e2) { console.warn('svnlog: could not copy to the clipboard', e2); }
+    }
+    copyBtn.textContent = ok ? 'Copied' : 'Failed';
+    setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1200);
+  };
+  buttons.appendChild(copyBtn);
+
+  // Working copy drop-down (with the "wc" button that edits the list), below the buttons.
+  const select = document.createElement('select');
+  select.style.cssText =
+    'display:block;flex:1;min-width:0;box-sizing:border-box;padding:3px 4px;cursor:pointer;' +
+    'font:12px -apple-system,Segoe UI,Arial,sans-serif;color:#172b4d;background:#fff;' +
+    'border:1px solid #c1c7d0;border-radius:3px;';
+
+  // (Re)builds the options from the current list; an empty list shows a hint instead.
+  function fillSelect() {
+    select.textContent = '';
+    if (!workingCopies.length) {
+      const o = document.createElement('option');
+      o.value = '';
+      o.textContent = '(no working copies)';
+      select.appendChild(o);
+      return;
+    }
+    for (const w of workingCopies) {
+      const o = document.createElement('option');
+      o.value = w.path;
+      o.textContent = w.label;
+      o.title = w.path;
+      select.appendChild(o);
+    }
+  }
+  fillSelect();
+  select.value = loadSelectedPath();
+  select.onchange = () => { saveSelectedPath(select.value); refresh(); };
+
+  const wcBtn = document.createElement('button');
+  wcBtn.type = 'button';
+  wcBtn.textContent = 'wc';
+  wcBtn.title = 'Add, edit or remove the working copies in the drop-down';
+  wcBtn.style.cssText =
+    'flex:none;padding:3px 8px;cursor:pointer;font:600 12px -apple-system,Segoe UI,Arial,sans-serif;' +
+    'color:#0052cc;background:#fff;border:1px solid #c1c7d0;border-radius:3px;';
+  wcBtn.onmouseenter = () => { wcBtn.style.background = '#ebecf0'; };
+  wcBtn.onmouseleave = () => { wcBtn.style.background = '#fff'; };
+  wcBtn.onclick = () => openEditor();
+
+  const selectRow = document.createElement('div');
+  selectRow.style.cssText = 'display:flex;gap:4px;padding:5px 6px 6px;border-top:1px solid #c1c7d0;';
+  selectRow.appendChild(select);
+  selectRow.appendChild(wcBtn);
+  body.appendChild(selectRow);
+
+  // Link part that names the chosen working copy ('' only when the list is empty: the buttons then open the editor instead).
+  function wcParam(prefix) {
+    return select.value ? prefix + 'path=' + encodeURIComponent(select.value) : '';
+  }
+
+  // ---- Working copy editor --------------------------------------------------------------------------
+  // The "wc" button opens a dialog to add, edit and remove entries. Saving stores the list in this browser
+  // (localStorage), so it survives updates of this script. Cancel or Esc discards the changes.
+  const PATH_RE = /^[A-Za-z]:\\[^"<>|*?\x00-\x1f]+$/;   // same rule as the launcher: a folder on a local drive
+  const FONT = '-apple-system,Segoe UI,Arial,sans-serif';
+  const INPUT_CSS =
+    'box-sizing:border-box;padding:4px 6px;font:12px ' + FONT + ';color:#172b4d;background:#fff;' +
+    'border:1px solid #c1c7d0;border-radius:3px;';
+
+  function editorButton(text, primary) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = text;
+    b.style.cssText =
+      'padding:5px 12px;cursor:pointer;font:600 12px ' + FONT + ';border-radius:3px;' +
+      (primary ? 'color:#fff;background:#0052cc;border:1px solid #0052cc;'
+               : 'color:#172b4d;background:#f4f5f7;border:1px solid #c1c7d0;');
+    return b;
+  }
+
+  function openEditor() {
+    if (document.getElementById('svnlog-editor')) return;
+
+    const back = document.createElement('div');
+    back.id = 'svnlog-editor';
+    back.style.cssText =
+      'position:fixed;top:0;left:0;right:0;bottom:0;z-index:2147483001;display:flex;align-items:center;' +
+      'justify-content:center;background:rgba(9,30,66,.45);font:12px/1.4 ' + FONT + ';';
+    const dlg = document.createElement('div');
+    dlg.style.cssText =
+      'box-sizing:border-box;width:min(680px,94vw);max-height:90vh;overflow:auto;padding:16px;background:#fff;' +
+      'color:#172b4d;border-radius:4px;box-shadow:0 8px 24px rgba(9,30,66,.4);';
+    back.appendChild(dlg);
+
+    const head = document.createElement('div');
+    head.textContent = 'Working copies';
+    head.style.cssText = 'font-size:14px;font-weight:600;margin-bottom:4px;';
+    const hint = document.createElement('div');
+    hint.textContent = 'A name (shown in the drop-down) and the folder of an SVN working copy on a local drive, e.g. D:\\Work\\Source. Kept in this browser.';
+    hint.style.cssText = 'color:#5e6c84;margin-bottom:10px;';
+
+    const rowsEl = document.createElement('div');
+    function addRow(label, path) {
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;gap:6px;align-items:center;margin-bottom:6px;';
+      const l = document.createElement('input');
+      l.type = 'text';
+      l.placeholder = 'Name';
+      l.value = label;
+      l.style.cssText = INPUT_CSS + 'flex:none;width:150px;';
+      const p = document.createElement('input');
+      p.type = 'text';
+      p.placeholder = 'D:\\Work\\Source';
+      p.value = path;
+      p.style.cssText = INPUT_CSS + 'flex:1;min-width:0;';
+      const x = editorButton('\u00d7', false);
+      x.title = 'Remove this working copy';
+      x.style.padding = '4px 9px';
+      x.onclick = () => { row.remove(); };
+      row.appendChild(l);
+      row.appendChild(p);
+      row.appendChild(x);
+      rowsEl.appendChild(row);
+      return l;
+    }
+    function fillRows(list) {
+      rowsEl.textContent = '';
+      for (const w of list) addRow(w.label, w.path);
+    }
+
+    const error = document.createElement('div');
+    error.style.cssText = 'color:#bf2600;min-height:16px;margin:2px 0 8px;';
+
+    const bar = document.createElement('div');
+    bar.style.cssText = 'display:flex;gap:6px;align-items:center;';
+    const addBtn = editorButton('+ Add', false);
+    addBtn.onclick = () => { addRow('', '').focus(); };
+    const resetBtn = editorButton('Reset to starting list', false);
+    resetBtn.title = 'Fill the rows with the starting list from the script (applied when you press Save)';
+    resetBtn.onclick = () => { error.textContent = ''; fillRows(WORKING_COPIES); };
+    const spacer = document.createElement('div');
+    spacer.style.cssText = 'flex:1;';
+    const cancelBtn = editorButton('Cancel', false);
+    const saveBtn = editorButton('Save', true);
+    bar.appendChild(addBtn);
+    bar.appendChild(resetBtn);
+    bar.appendChild(spacer);
+    bar.appendChild(cancelBtn);
+    bar.appendChild(saveBtn);
+
+    function close() { back.remove(); }
+
+    function save() {
+      const list = [];
+      const seen = new Set();
+      for (const row of rowsEl.children) {
+        const inputs = row.querySelectorAll('input');
+        const path = inputs[1].value.trim().replace(/\//g, '\\').replace(/\\+$/, '');
+        let label = inputs[0].value.trim();
+        if (!path && !label) continue;   // a blank row is just ignored
+        if (!PATH_RE.test(path)) {
+          error.textContent = 'Not a folder on a local drive (like D:\\Work\\Source): ' + (path || '(empty)');
+          inputs[1].focus();
+          return;
+        }
+        if (seen.has(path.toLowerCase())) {
+          error.textContent = 'Listed twice: ' + path;
+          inputs[1].focus();
+          return;
+        }
+        seen.add(path.toLowerCase());
+        if (!label) label = path.split('\\').pop();
+        list.push({ label: label, path: path });
+      }
+      workingCopies = list;
+      saveList(list);
+      const keep = select.value;
+      fillSelect();
+      select.value = list.some((w) => w.path === keep) ? keep : (list.length ? list[0].path : '');
+      if (select.value) saveSelectedPath(select.value);
+      refresh();
+      close();
+    }
+    cancelBtn.onclick = close;
+    saveBtn.onclick = save;
+
+    dlg.addEventListener('keydown', (e) => {
+      e.stopPropagation();   // keep Jira's keyboard shortcuts away from the editor
+      if (e.key === 'Escape') close();
+      else if (e.key === 'Enter' && e.target.tagName === 'INPUT') save();
+    });
+    dlg.addEventListener('keyup', (e) => e.stopPropagation());
+    dlg.addEventListener('keypress', (e) => e.stopPropagation());
+
+    dlg.appendChild(head);
+    dlg.appendChild(hint);
+    dlg.appendChild(rowsEl);
+    dlg.appendChild(error);
+    dlg.appendChild(bar);
+
+    fillRows(workingCopies);
+    if (!rowsEl.children.length) addRow('', '');
+    document.body.appendChild(back);
+    const first = rowsEl.querySelector('input');
+    if (first) first.focus();
+  }
+
+  // ---- Update check ---------------------------------------------------------------------------------
+  // Tampermonkey also updates the script by itself (see @updateURL above). This adds a visible hint: once in a while
+  // the @version line of the file on GitHub is read, and when it is newer than this script an "Update" link appears
+  // at the bottom of the box. The link opens the raw file; Tampermonkey then shows its install page (press Update there).
+  const UPDATE_URL = 'https://raw.githubusercontent.com/AndrejsStrumfs/JiraHelpers/main/SvnLogLauncher/svnlog.user.js';
+  const UPDATE_KEY = 'svnlog.updateCheck';
+  const UPDATE_EVERY_MS = 6 * 60 * 60 * 1000;
+  const OWN_VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '';
+
+  const updateLink = document.createElement('a');
+  updateLink.href = UPDATE_URL;
+  updateLink.target = '_blank';
+  updateLink.rel = 'noopener';
+  updateLink.style.cssText =
+    'display:none;padding:6px 8px;border-top:1px solid #c1c7d0;text-align:center;font-weight:600;' +
+    'color:#006644;background:#e3fcef;text-decoration:none;cursor:pointer;';
+  body.appendChild(updateLink);
+
+  function isNewer(remote, own) {
+    const a = remote.split('.').map(Number);
+    const b = own.split('.').map(Number);
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+      const x = a[i] || 0;
+      const y = b[i] || 0;
+      if (x !== y) return x > y;
+    }
+    return false;
+  }
+
+  function showUpdate(remote) {
+    if (remote && OWN_VERSION && isNewer(remote, OWN_VERSION)) {
+      updateLink.textContent = 'Update to v' + remote;
+      updateLink.title = 'A newer version is on GitHub (this one is v' + OWN_VERSION + '). Opens the install page of Tampermonkey; press Update there.';
+      updateLink.style.display = 'block';
+    } else {
+      updateLink.style.display = 'none';
+    }
+  }
+
+  function fetchRemoteVersion(done) {
+    if (typeof GM_xmlhttpRequest !== 'function') { done(null); return; }
+    GM_xmlhttpRequest({
+      method: 'GET',
+      url: UPDATE_URL,
+      timeout: 10000,
+      onload: (r) => {
+        const m = r.status === 200 && /@version\s+([0-9]+(?:\.[0-9]+)*)/.exec(String(r.responseText).slice(0, 4000));
+        done(m ? m[1] : null);
+      },
+      onerror: () => done(null),
+      ontimeout: () => done(null),
+    });
+  }
+
+  // At most one request every few hours; in between the remembered answer is used.
+  function checkForUpdate() {
+    if (!OWN_VERSION) return;
+    let cached = null;
+    try { cached = JSON.parse(localStorage.getItem(UPDATE_KEY)); } catch (e) { /* ignore */ }
+    if (cached && typeof cached.v === 'string' && Date.now() - cached.t < UPDATE_EVERY_MS) { showUpdate(cached.v); return; }
+    fetchRemoteVersion((v) => {
+      if (!v) return;
+      try { localStorage.setItem(UPDATE_KEY, JSON.stringify({ t: Date.now(), v: v })); } catch (e) { /* ignore */ }
+      showUpdate(v);
+    });
+  }
+
+  // ---- Moving the box -------------------------------------------------------------------------------
+  // Dragging the grip strip moves the whole box; the position is remembered in this browser. Until it has been
+  // moved the box stays in the bottom-left corner. The position shown is always kept inside the window.
+  let pos = loadPos();
+  let drag = null;
+
+  function clamp(p) {
+    const maxX = Math.max(0, document.documentElement.clientWidth - box.offsetWidth);
+    const maxY = Math.max(0, document.documentElement.clientHeight - box.offsetHeight);
+    return { x: Math.min(Math.max(0, p.x), maxX), y: Math.min(Math.max(0, p.y), maxY) };
+  }
+
+  function place() {
+    if (!pos) {
+      box.style.left = '12px';
+      box.style.top = 'auto';
+      box.style.bottom = '12px';
+      return;
+    }
+    const p = clamp(pos);
+    box.style.left = p.x + 'px';
+    box.style.top = p.y + 'px';
+    box.style.bottom = 'auto';
+  }
+
+  grip.onpointerdown = (e) => {
+    if (e.button !== 0) return;
+    const r = box.getBoundingClientRect();
+    drag = { sx: e.clientX, sy: e.clientY, bx: r.left, by: r.top, moved: false };
+    try { grip.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+    e.preventDefault();
+  };
+  grip.onpointermove = (e) => {
+    if (!drag) return;
+    const dx = e.clientX - drag.sx;
+    const dy = e.clientY - drag.sy;
+    if (!drag.moved && Math.hypot(dx, dy) < 3) return;   // a plain click or double-click is not a move
+    if (!drag.moved) { drag.moved = true; grip.style.cursor = 'grabbing'; }
+    pos = clamp({ x: drag.bx + dx, y: drag.by + dy });
+    place();
+  };
+  const endDrag = () => {
+    if (!drag) return;
+    if (drag.moved) savePos(pos);
+    drag = null;
+    grip.style.cursor = 'grab';
+  };
+  grip.onpointerup = endDrag;
+  grip.onpointercancel = endDrag;
+  grip.ondblclick = () => { pos = null; savePos(null); place(); };
+  window.addEventListener('resize', place);
+
+  function refresh() {
+    const key = currentIssueKey();
+    if (!key) { box.style.display = 'none'; return; }
+    logLink.href = 'svnlog:' + key + wcParam('?');
+    select.title = 'Working copy used by the buttons: ' + select.value;
+    box.style.display = 'flex';
+    place();
+  }
+
+  document.body.appendChild(box);
+  refresh();
+  // Jira boards change the open issue without a page load, so just re-check periodically.
+  setInterval(refresh, 800);
+  checkForUpdate();
+  setInterval(checkForUpdate, 30 * 60 * 1000);
+})();
