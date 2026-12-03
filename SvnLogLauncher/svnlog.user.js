@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jira to SVN log
 // @namespace    svnlog-launcher
-// @version      1.8
+// @version      1.9
 // @description  Jira Cloud issue pages: "SVN log" (TortoiseSVN log filtered by the ticket key), "Commit" (TortoiseSVN commit dialog prefilled with "#KEY" + ticket title) for the working copy picked in a drop-down, and "Copy" (ticket key to the clipboard); the box can be dragged by the strip on its left and the working copy list is edited with the "wc" button; updates come from GitHub (an "Update" link appears when a newer version exists); needs the svnlog: protocol from install.ps1
 // @match        https://vismahorizon.atlassian.net/*
 // @homepageURL  https://github.com/AndrejsStrumfs/JiraHelpers
@@ -426,6 +426,44 @@
   const UPDATE_KEY = 'svnlog.updateCheck';
   const UPDATE_EVERY_MS = 6 * 60 * 60 * 1000;
   const OWN_VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '';
+
+  // Small line under the drop-down: the installed version and a link that asks GitHub right now (no 6-hour wait).
+  const verRow = document.createElement('div');
+  verRow.style.cssText =
+    'display:none;justify-content:space-between;align-items:center;gap:10px;padding:4px 8px 5px;' +
+    'border-top:1px solid #c1c7d0;font-size:11px;color:#5e6c84;';
+  const verText = document.createElement('span');
+  verText.textContent = 'v' + OWN_VERSION;
+  const checkBtn = document.createElement('button');
+  checkBtn.type = 'button';
+  checkBtn.style.cssText =
+    'padding:0;border:0;background:none;cursor:pointer;font:inherit;color:#0052cc;text-decoration:underline;';
+  verRow.appendChild(verText);
+  verRow.appendChild(checkBtn);
+  body.appendChild(verRow);
+  if (OWN_VERSION && typeof GM_xmlhttpRequest === 'function') verRow.style.display = 'flex';
+
+  const CHECK_TEXT = 'Check for update';
+  checkBtn.textContent = CHECK_TEXT;
+  checkBtn.title = 'Ask GitHub now whether a newer version of this script exists';
+  let checking = false;
+  checkBtn.onclick = () => {
+    if (checking) return;
+    checking = true;
+    checkBtn.textContent = 'Checking...';
+    fetchRemoteVersion((v) => {
+      let msg;
+      if (!v) {
+        msg = 'Check failed, try again';
+      } else {
+        try { localStorage.setItem(UPDATE_KEY, JSON.stringify({ t: Date.now(), v: v })); } catch (e) { /* ignore */ }
+        showUpdate(v);
+        msg = isNewer(v, OWN_VERSION) ? 'Newer version found' : 'Up to date';
+      }
+      checkBtn.textContent = msg;
+      setTimeout(() => { checkBtn.textContent = CHECK_TEXT; checking = false; }, 3000);
+    });
+  };
 
   const updateLink = document.createElement('a');
   updateLink.href = UPDATE_URL;
