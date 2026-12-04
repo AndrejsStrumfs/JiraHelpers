@@ -10,7 +10,7 @@
   4. Without -FromGitHub: opens the userscript's install address (GitHub) in Chrome, so that Tampermonkey offers to install it.
      The userscript then updates itself through Tampermonkey; only the launcher files need update.cmd.
 
-  Your working copies are set inside Jira with the small "wc" button next to the drop-down.
+  Your working copies are set inside Jira with the small "..." button next to the drop-down.
 
 .PARAMETER FromGitHub
   Update: download the newest launcher files from GitHub instead of copying them from this folder. Leaves the browser alone.
@@ -108,6 +108,6 @@ Write-Host '     Without internet access: in Tampermonkey create a new script an
 Write-Host "     $(Join-Path $appDir 'svnlog.user.js')"
 Write-Host '  2. Open a ticket on https://vismahorizon.atlassian.net and click "SVN log".'
 Write-Host '     When Chrome asks to open the app, tick "Always allow".'
-Write-Host '     Your working copies: click the small "wc" button next to the drop-down to add, edit or remove them.'
+Write-Host '     Your working copies: click the small "..." button next to the drop-down to add, edit or remove them.'
 Write-Host ''
 Write-Host 'Later launcher updates: the Jira script offers them by itself, or run update.cmd in the folder above.'

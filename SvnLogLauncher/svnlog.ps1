@@ -9,15 +9,22 @@
                                           folder on a local drive inside an SVN working copy, otherwise it is refused
     svnlog:HOR-181966?action=commit&path=<url-encoded local folder>&title=<url-encoded ticket title>
                                        -> commit window of that folder with the message "#HOR-181966" + new line + title
-  path= is required; the Tampermonkey userscript always sends it.
+    svnlog:HOR-181966?action=merge&from=685&wcs=<url-encoded 685=C:\wc\Source_685|690=...|trunk=C:\wc\Source>&title=..&status=..&fix=..
+                                       -> a console window that merges the ticket's trunk commits into every working copy whose
+                                          version is 685 or higher (version = the release number, "trunk" marks the trunk working
+                                          copy), asks for a confirmation first and never commits (see Invoke-MergeJob below)
+  path= is required for log and commit; the Tampermonkey userscript always sends it.
   lv=<n> (also sent by the userscript) is the launcher version the script needs. When it is higher than $LauncherVersion
   below, the user is asked whether to update the launcher now (update.cmd downloads the new files from GitHub).
   The title is only ever written into a message file for TortoiseSVN, it never reaches a command line.
-  -DryRun prints the TortoiseProc command line (and the commit message) instead of launching it.
+  -DryRun prints the TortoiseProc command line (and the commit message) instead of launching it. For action=merge it runs
+  the read-only part (finds the ticket's commits and what is still to merge) in the current window and stops before any change.
+  -MergeJob <file> is used internally: the merge window runs the job the handler wrote into that file.
   Every call is logged to %LOCALAPPDATA%\SvnLogLauncher\svnlog.log (the handler runs without a window).
 #>
 param(
     [Parameter(Position = 0)][string]$Uri = '',
+    [string]$MergeJob = '',
     [switch]$DryRun
 )
 
@@ -25,7 +32,7 @@ $ErrorActionPreference = 'Stop'
 
 # Version of this launcher. Raise it, together with NEEDS_LAUNCHER in svnlog.user.js, whenever the launcher files
 # (svnlog.ps1 and friends) change in a way that colleagues must get; they are then offered the update on their next click.
-$LauncherVersion = 1
+$LauncherVersion = 2
 
 function Write-Log([string]$Message) {
     try {
@@ -84,6 +91,321 @@ function Request-LauncherUpdate([int]$Needed) {
     return $false
 }
 
+# ---- Merge of a ticket from trunk into the release branches (action=merge) --------------------------------------------
+# The userscript sends the release number from the ticket's Fix version (from=) and its working copy list with versions
+# (wcs=<version>=<folder>|...; the version "trunk" marks the trunk working copy). Every branch working copy whose version is
+# that number or higher gets the ticket's trunk commits merged (685 -> 685 and 690). It runs in its own console window
+# (-MergeJob <job file>) because it asks for a confirmation. Nothing is committed: the TortoiseSVN commit dialog is opened
+# for each merged working copy, with the message TortoiseSVN's own merge writes ("Merged revision(s) ... from Apvarsnis/trunk:"
+# followed by the commit messages of the merged revisions).
+
+function Find-Svn {
+    $cmd = Get-Command 'svn.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { return $cmd.Source }
+    $tp = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\TortoiseSVN' -Name ProcPath -ErrorAction SilentlyContinue).ProcPath
+    $candidates = @()
+    if ($tp) { $candidates += (Join-Path (Split-Path -Parent $tp) 'svn.exe') }
+    $candidates += (Join-Path $env:ProgramFiles 'TortoiseSVN\bin\svn.exe')
+    foreach ($c in $candidates) { if (Test-Path -LiteralPath $c) { return $c } }
+    throw 'svn.exe (the command-line client of TortoiseSVN) was not found. Reinstall TortoiseSVN with the command line client tools, or put svn.exe on the PATH.'
+}
+
+function Find-TortoiseProc {
+    $tp = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\TortoiseSVN' -Name ProcPath -ErrorAction SilentlyContinue).ProcPath
+    if (-not $tp) { $tp = Join-Path $env:ProgramFiles 'TortoiseSVN\bin\TortoiseProc.exe' }
+    if (-not (Test-Path -LiteralPath $tp)) { throw "TortoiseProc.exe not found: $tp" }
+    return $tp
+}
+
+# Runs svn and returns its output lines; the exit code is left in $script:SvnExit. Error text of svn goes straight to the window.
+function Invoke-Svn([string[]]$SvnArgs) {
+    $out = & $script:Svn @SvnArgs
+    $script:SvnExit = $LASTEXITCODE
+    $out
+}
+
+# Runs svn and shows its output as it comes; the exit code is left in $script:SvnExit.
+function Invoke-SvnLive([string[]]$SvnArgs) {
+    & $script:Svn @SvnArgs | ForEach-Object { Write-Host $_ }
+    $script:SvnExit = $LASTEXITCODE
+}
+
+# One item of "svn info" (url, wc-root, repos-root-url, revision) or $null when svn could not tell.
+function Get-SvnItem([string]$Item, [string]$Target) {
+    $r = @(Invoke-Svn @('info', '--show-item', $Item, $Target))
+    if ($script:SvnExit -ne 0 -or $r.Count -eq 0) { return $null }
+    return ([string]$r[0]).Trim()
+}
+
+function Read-YesNo([string]$Question) {
+    $a = Read-Host ('{0} [Y/N]' -f $Question)
+    return ($a -match '^\s*(y|yes)\s*$')
+}
+
+function Format-Revs($Revs) {
+    return ((@($Revs) | ForEach-Object { 'r' + $_ }) -join ', ')
+}
+
+# Commits on trunk whose message names the ticket (word boundaries, so HOR-18196 does not match HOR-181960), oldest first.
+function Get-TicketRevisions([string]$TrunkUrl, [string]$Key, [int]$Low) {
+    $xmlLines = @(Invoke-Svn @('log', '--xml', '--search', $Key, '-r', ('HEAD:{0}' -f $Low), $TrunkUrl))
+    if ($script:SvnExit -ne 0) { throw "svn log failed on $TrunkUrl" }
+    $doc = [xml]($xmlLines -join "`n")
+    $re = '\b' + [regex]::Escape($Key) + '\b'
+    $list = New-Object System.Collections.ArrayList
+    foreach ($e in $doc.log.logentry) {
+        if (-not $e) { continue }
+        $msg = [string]$e.msg
+        if ([regex]::IsMatch($msg, $re, 'IgnoreCase')) {
+            [void]$list.Add([pscustomobject]@{ Rev = [int]$e.revision; Author = [string]$e.author; Date = (([string]$e.date) + '          ').Substring(0, 10).Trim(); Msg = $msg })
+        }
+    }
+    return @($list | Sort-Object Rev)
+}
+
+# Trunk revisions that the branch working copy has not got yet ("svn mergeinfo --show-revs eligible"), as numbers.
+function Get-EligibleRevisions([string]$TrunkUrl, [string]$WcPath, [int]$LowRev) {
+    $lines = @(Invoke-Svn @('mergeinfo', '--show-revs', 'eligible', '-r', ('{0}:HEAD' -f $LowRev), $TrunkUrl, $WcPath))
+    if ($script:SvnExit -ne 0) {
+        $lines = @(Invoke-Svn @('mergeinfo', '--show-revs', 'eligible', $TrunkUrl, $WcPath))
+        if ($script:SvnExit -ne 0) { throw "svn mergeinfo failed for $WcPath" }
+    }
+    $revs = @()
+    foreach ($l in $lines) {
+        if (([string]$l) -match '^r(\d+)\s*$') { $revs += [int]$Matches[1] }
+    }
+    return $revs
+}
+
+# Number of locally changed items and of conflicted items in a working copy (unversioned files are ignored).
+function Get-WcState([string]$WcPath) {
+    $xmlLines = @(Invoke-Svn @('status', '--xml', '-q', $WcPath))
+    if ($script:SvnExit -ne 0) { throw "svn status failed for $WcPath" }
+    $doc = [xml]($xmlLines -join "`n")
+    $changed = 0
+    $conflicts = 0
+    foreach ($en in $doc.status.target.entry) {
+        if (-not $en) { continue }
+        $ws = $en.'wc-status'
+        $item = [string]$ws.item
+        $props = [string]$ws.props
+        $tree = [string]$ws.'tree-conflicted'
+        if ($item -in @('external', 'unversioned', 'ignored', 'none')) { continue }
+        if ($item -eq 'normal' -and ($props -in @('none', 'normal')) -and $tree -ne 'true') { continue }
+        $changed++
+        if ($item -eq 'conflicted' -or $props -eq 'conflicted' -or $tree -eq 'true') { $conflicts++ }
+    }
+    return [pscustomobject]@{ Changed = $changed; Conflicts = $conflicts }
+}
+
+function Invoke-MergeJob($Job) {
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    $key = ([string]$Job.key).ToUpperInvariant()
+    $from = [int]$Job.from
+    $title = [string]$Job.title
+    $status = [string]$Job.status
+    $fix = [string]$Job.fix
+    $entries = @($Job.wcs)
+    $script:Svn = Find-Svn
+    Write-Log "Merge: $key from release $from"
+
+    Write-Host ''
+    Write-Host ('Merge of {0} from trunk into the release branches' -f $key) -ForegroundColor Cyan
+    if ($title) { Write-Host "Title:         $title" }
+    if ($fix) { Write-Host "Fix versions:  $fix  (merging into release $from and higher)" }
+    else { Write-Host "Merging into release $from and higher" }
+    if ($status) {
+        Write-Host "Jira status:   $status"
+        if ($status -notmatch '^\s*waiting to merge\s*$') {
+            Write-Host "WARNING: the ticket is not in the status 'Waiting to Merge'." -ForegroundColor Yellow
+        }
+    }
+
+    # The trunk working copy (version "trunk"): only its address is used, as the source of the merge.
+    $trunks = @($entries | Where-Object { $_.version -eq 'trunk' })
+    if ($trunks.Count -ne 1) { throw 'The working copy list needs exactly one entry with the version "trunk" (set it with the "..." button in Jira).' }
+    $trunkPath = [string]$trunks[0].path
+    $trunkUrl = Get-SvnItem 'url' $trunkPath
+    if (-not $trunkUrl) { throw "The folder marked as trunk is not an SVN working copy: $trunkPath" }
+    if ($trunkUrl -notmatch '/trunk/?$') { throw "The folder marked as trunk does not come from a trunk address: $trunkPath is $trunkUrl" }
+    $trunkUrl = $trunkUrl.TrimEnd('/')
+    $trunkRoot = Get-SvnItem 'repos-root-url' $trunkPath
+    # Address of trunk inside the repository without the leading ^/ (Apvarsnis/trunk), as TortoiseSVN writes it in merge messages.
+    $trunkRel = Get-SvnItem 'relative-url' $trunkPath
+    if ($trunkRel) { $trunkRel = $trunkRel -replace '^\^/', '' }
+    elseif ($trunkRoot -and $trunkUrl.StartsWith($trunkRoot, [StringComparison]::OrdinalIgnoreCase)) { $trunkRel = $trunkUrl.Substring($trunkRoot.Length).Trim('/') }
+    else { $trunkRel = $trunkUrl }
+    $head = Get-SvnItem 'revision' $trunkUrl
+    if (-not $head -or $head -notmatch '^\d+$') { throw "Could not read the head revision of $trunkUrl" }
+    Write-Host "Source:        $trunkUrl"
+
+    # Targets: branch working copies with version >= from, lowest first.
+    $branches = @($entries | Where-Object { ([string]$_.version) -match '^\d+$' } | Sort-Object { [int]$_.version })
+    $targets = @($branches | Where-Object { [int]$_.version -ge $from })
+    $below = @($branches | Where-Object { [int]$_.version -lt $from })
+    if ($targets.Count -eq 0) { throw "The working copy list has no entry with version $from or higher (set versions with the `"...`" button in Jira)." }
+
+    $plan = @()
+    foreach ($t in $targets) {
+        $item = [pscustomobject]@{ Version = [int]$t.version; Path = ([string]$t.path); Problem = ''; Revs = @(); Skipped = @(); Local = 0 }
+        if (-not (Test-Path -LiteralPath $item.Path -PathType Container)) {
+            $item.Problem = 'the folder does not exist on this PC'
+        } else {
+            $url = Get-SvnItem 'url' $item.Path
+            $root = Get-SvnItem 'wc-root' $item.Path
+            if (-not $url) { $item.Problem = 'not an SVN working copy' }
+            elseif ($root -and ($root.TrimEnd('\') -ine $item.Path.TrimEnd('\'))) { $item.Problem = "not the root of its working copy (the root is $root)" }
+            elseif ((Get-SvnItem 'repos-root-url' $item.Path) -ne $trunkRoot) { $item.Problem = 'belongs to another repository than the trunk' }
+            elseif ($url -match '/Source_(\d+)/?$' -and [int]$Matches[1] -ne $item.Version) { $item.Problem = "its address ($url) says release $($Matches[1]), but the list says $($item.Version)" }
+        }
+        $plan += $item
+    }
+
+    # The ticket's commits on trunk. Only the last revisions are searched first (the whole history is slow).
+    $window = 40000
+    $low = [Math]::Max(1, [int]$head - $window)
+    Write-Host ''
+    Write-Host ('Searching the trunk log for {0} (r{1} to HEAD) ...' -f $key, $low)
+    $revs = @(Get-TicketRevisions $trunkUrl $key $low)
+    if ($revs.Count -eq 0 -and $low -gt 1) {
+        if (Read-YesNo ("No commit message of the last $window revisions mentions $key. Search the whole history?")) {
+            $low = 1
+            $revs = @(Get-TicketRevisions $trunkUrl $key $low)
+        }
+    }
+    if ($revs.Count -eq 0) { throw "No commit message on trunk mentions $key." }
+
+    Write-Host ''
+    Write-Host ('Commits of {0} on trunk ({1}):' -f $key, $revs.Count)
+    foreach ($r in $revs) {
+        $first = (([string]$r.Msg) -split "`r?`n")[0].Trim()
+        if ($first.Length -gt 70) { $first = $first.Substring(0, 70) + '...' }
+        Write-Host ('  r{0}  {1}  {2}  {3}' -f $r.Rev, $r.Date, $r.Author, $first)
+    }
+    $lowRev = [int](($revs | Measure-Object -Property Rev -Minimum).Minimum)
+
+    foreach ($item in $plan) {
+        if ($item.Problem) { continue }
+        $eligible = @(Get-EligibleRevisions $trunkUrl $item.Path $lowRev)
+        $item.Revs = @($revs | Where-Object { $eligible -contains $_.Rev } | ForEach-Object { $_.Rev })
+        $item.Skipped = @($revs | Where-Object { $eligible -notcontains $_.Rev } | ForEach-Object { $_.Rev })
+        $item.Local = (Get-WcState $item.Path).Changed
+    }
+
+    Write-Host ''
+    Write-Host 'Plan:' -ForegroundColor Cyan
+    foreach ($item in $plan) {
+        Write-Host ('  {0}  {1}' -f $item.Version, $item.Path)
+        if ($item.Problem) {
+            Write-Host ('       SKIPPED: {0}' -f $item.Problem) -ForegroundColor Yellow
+        } elseif ($item.Revs.Count -eq 0) {
+            Write-Host '       nothing to merge: every commit is already merged or older than the branch'
+        } else {
+            Write-Host ('       to merge: {0}' -f (Format-Revs $item.Revs))
+            if ($item.Skipped.Count -gt 0) { Write-Host ('       not needed (already merged or older than the branch): {0}' -f (Format-Revs $item.Skipped)) }
+        }
+        if (-not $item.Problem -and $item.Local -gt 0) {
+            Write-Host ('       WARNING: the working copy has {0} local change(s); they stay as they are and show up in the commit dialog next to the merge.' -f $item.Local) -ForegroundColor Yellow
+        }
+    }
+    if ($below.Count -gt 0) {
+        Write-Host ('  Not touched (version below {0}): {1}' -f $from, (($below | ForEach-Object { $_.version }) -join ', '))
+    }
+
+    $toDo = @($plan | Where-Object { -not $_.Problem -and $_.Revs.Count -gt 0 })
+    if ($toDo.Count -eq 0) { Write-Host ''; Write-Host 'Nothing to merge.'; return }
+    if ($DryRun) { Write-Host ''; Write-Host 'Dry run: nothing was changed.'; return }
+
+    Write-Host ''
+    if (-not (Read-YesNo ('Update the {0} working copy(ies) above to HEAD and merge the commits?' -f $toDo.Count))) {
+        Write-Host 'Cancelled, nothing was changed.'
+        return
+    }
+
+    $tp = Find-TortoiseProc
+    $msgDir = Join-Path $env:LOCALAPPDATA 'SvnLogLauncher'
+    if (-not (Test-Path -LiteralPath $msgDir)) { New-Item -ItemType Directory -Path $msgDir | Out-Null }
+    $results = @()
+    foreach ($item in $toDo) {
+        Write-Host ''
+        Write-Host ('=== {0}  {1}' -f $item.Version, $item.Path) -ForegroundColor Cyan
+
+        $st = Get-WcState $item.Path
+        if ($st.Changed -gt 0) {
+            Write-Host ('WARNING: the working copy has {0} local change(s). They stay as they are and will be listed in the commit dialog together with the merge, so pick the files to commit with care.' -f $st.Changed) -ForegroundColor Yellow
+        }
+
+        Write-Host 'svn update ...'
+        Invoke-SvnLive @('update', '--non-interactive', $item.Path)
+        if ($script:SvnExit -ne 0) {
+            Write-Host 'SKIPPED: svn update failed.' -ForegroundColor Red
+            $results += ('{0}: skipped, svn update failed' -f $item.Version)
+            continue
+        }
+
+        Write-Host ('svn merge {0} ...' -f (Format-Revs $item.Revs))
+        Invoke-SvnLive @('merge', '--non-interactive', '--accept', 'postpone', '-c', ($item.Revs -join ','), $trunkUrl, $item.Path)
+        if ($script:SvnExit -ne 0) {
+            Write-Host 'The merge reported an error, see above. Check the working copy before going on.' -ForegroundColor Red
+            $results += ('{0}: svn merge failed, check the working copy' -f $item.Version)
+            continue
+        }
+        Write-Log "Merged $(Format-Revs $item.Revs) of $key into $($item.Path)"
+
+        $after = Get-WcState $item.Path
+        # The message TortoiseSVN's own merge writes: "Merged revision(s) 1, 2 from Apvarsnis/trunk:", then the commit message
+        # of each merged revision (oldest first) followed by a line of dots.
+        $lines = @('Merged revision(s) ' + ($item.Revs -join ', ') + ' from ' + $trunkRel + ':')
+        foreach ($rev in $item.Revs) {
+            $c = $revs | Where-Object { $_.Rev -eq $rev } | Select-Object -First 1
+            $lines += (([string]$c.Msg -replace '^﻿+', '').Trim() -replace "`r?`n", "`r`n")
+            $lines += '........'
+        }
+        $text = ($lines -join "`r`n") + "`r`n"
+        $msgFile = Join-Path $msgDir ('mergemsg-{0}-{1}-{2}.txt' -f $key, $item.Version, (Get-Date -Format 'yyyyMMddHHmmssfff'))
+        [IO.File]::WriteAllText($msgFile, $text, [Text.UTF8Encoding]::new($false))
+
+        if ($after.Conflicts -gt 0) {
+            Write-Host ('{0} conflict(s). Resolve them in the "Check for modifications" window that opens (right click > Edit conflicts), then commit with this message:' -f $after.Conflicts) -ForegroundColor Yellow
+            Write-Host $text
+            Start-Process -FilePath $tp -ArgumentList ('/command:repostatus /path:"{0}"' -f $item.Path)
+            $results += ('{0}: merged with {1} conflict(s), resolve them, then commit' -f $item.Version, $after.Conflicts)
+        } else {
+            Write-Host ('Merged, {0} changed item(s) in the working copy now ({1} were there before). The commit dialog is opening.' -f $after.Changed, $st.Changed) -ForegroundColor Green
+            Start-Process -FilePath $tp -ArgumentList ('/command:commit /path:"{0}" /logmsgfile:"{1}"' -f $item.Path, $msgFile)
+            $results += ('{0}: merged, commit dialog opened' -f $item.Version)
+        }
+    }
+
+    Write-Host ''
+    Write-Host 'Result (nothing was committed by this window):' -ForegroundColor Cyan
+    foreach ($r in $results) { Write-Host ('  ' + $r) }
+}
+
+if ($MergeJob) {
+    $mergeExit = 0
+    try {
+        $job = Get-Content -LiteralPath $MergeJob -Raw -Encoding UTF8 | ConvertFrom-Json
+        Invoke-MergeJob $job
+    } catch {
+        Write-Log "ERROR (merge): $($_.Exception.Message)"
+        Write-Host ''
+        Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
+        $mergeExit = 1
+    }
+    Write-Host ''
+    [void](Read-Host 'Press Enter to close')
+    exit $mergeExit
+}
+
+# Reads a text parameter of the link: control characters removed, cut to a maximum length.
+function Get-TextParam($Params, [string]$Name, [int]$Max) {
+    if (-not $Params.ContainsKey($Name)) { return '' }
+    $v = ([string]$Params[$Name] -replace '[\x00-\x1f]+', ' ').Trim()
+    if ($v.Length -gt $Max) { $v = $v.Substring(0, $Max) }
+    return $v
+}
+
 try {
     Write-Log "Invoked: $Uri"
 
@@ -101,12 +423,53 @@ try {
 
     $action = 'log'
     if ($params.ContainsKey('action')) { $action = $params['action'].ToLowerInvariant() }
-    if ($action -ne 'log' -and $action -ne 'commit') { throw "Unknown action '$action' (use log or commit)" }
+    if ($action -ne 'log' -and $action -ne 'commit' -and $action -ne 'merge') { throw "Unknown action '$action' (use log, commit or merge)" }
 
     # The userscript says which launcher version it needs (lv=); offer the update when this launcher is older.
     $needed = 0
     if ($params.ContainsKey('lv') -and [int]::TryParse($params['lv'], [ref]$needed) -and $needed -gt $LauncherVersion) {
         if (Request-LauncherUpdate $needed) { Write-Log "Launcher update started (needed v$needed, this is v$LauncherVersion)"; exit 0 }
+    }
+
+    if ($action -eq 'merge') {
+        # Everything from the link is validated here; the job (also the title) travels in a file, never on a command line.
+        if (-not $params.ContainsKey('from') -or $params['from'] -notmatch '^\d{2,5}$') { throw 'The link names no release number (from=).' }
+        $wcs = @()
+        if ($params.ContainsKey('wcs')) {
+            foreach ($item in $params['wcs'].Split('|')) {
+                if (-not $item.Trim()) { continue }
+                $kv = $item.Split('=', 2)
+                if ($kv.Count -ne 2) { throw "Not a valid working copy entry in the link: $item" }
+                $wcVersion = $kv[0].Trim().ToLowerInvariant()
+                $wcFolder = $kv[1].Trim().TrimEnd('\')
+                if ($wcVersion -notmatch '^(?:\d{2,5}|trunk)$') { throw "Not a valid version in the link: $wcVersion" }
+                if ($wcFolder -notmatch '^[A-Za-z]:\\[^"<>|*?\x00-\x1f]+$') { throw "Not a local folder path: $wcFolder" }
+                $wcs += [pscustomobject]@{ version = $wcVersion; path = $wcFolder }
+            }
+        }
+        if ($wcs.Count -eq 0 -or $wcs.Count -gt 30) { throw 'The link names no working copies with versions (wcs=). Set the versions with the "..." button in Jira.' }
+
+        $job = [pscustomobject]@{
+            key    = $key
+            from   = [int]$params['from']
+            status = (Get-TextParam $params 'status' 80)
+            fix    = (Get-TextParam $params 'fix' 200)
+            title  = (Get-TextParam $params 'title' 300)
+            wcs    = $wcs
+        }
+
+        if ($DryRun) { Invoke-MergeJob $job; exit 0 }
+
+        $jobDir = Join-Path $env:LOCALAPPDATA 'SvnLogLauncher'
+        if (-not (Test-Path -LiteralPath $jobDir)) { New-Item -ItemType Directory -Path $jobDir | Out-Null }
+        Get-ChildItem -LiteralPath $jobDir -File | Where-Object { $_.Name -like 'merge-*.json' -or $_.Name -like 'mergemsg-*.txt' } |
+            Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-1) } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+        $jobFile = Join-Path $jobDir ('merge-{0}-{1}.json' -f $key, (Get-Date -Format 'yyyyMMddHHmmssfff'))
+        [IO.File]::WriteAllText($jobFile, ($job | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($true))
+        Write-Log "Merge window: $jobFile"
+        Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath), '-MergeJob', ('"{0}"' -f $jobFile))
+        exit 0
     }
 
     # The folder chosen in the userscript. Only a folder on a local drive that lies inside an SVN working copy is accepted
@@ -129,8 +492,9 @@ try {
 
     $commitText = $null
     if ($action -eq 'commit') {
-        # Commit window with the message "#KEY" + new line + ticket title, handed over as a UTF-8 (with BOM) file
-        # so that Latvian letters survive. Message files older than a day are removed.
+        # Commit window with the message "#KEY" + new line + ticket title, handed over as a UTF-8 file. No BOM: TortoiseSVN
+        # reads the file as UTF-8 (Latvian letters survive) but keeps a BOM as a character at the start of the commit
+        # message (seen in a real commit message). Message files older than a day are removed.
         $title = ''
         if ($params.ContainsKey('title')) { $title = ($params['title'] -replace '[\x00-\x1f]+', ' ').Trim() }
         $commitText = '#' + $key
@@ -144,7 +508,7 @@ try {
             Get-ChildItem -LiteralPath $msgDir -Filter 'commitmsg-*.txt' |
                 Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-1) } |
                 Remove-Item -Force -ErrorAction SilentlyContinue
-            [IO.File]::WriteAllText($msgFile, $commitText, [Text.UTF8Encoding]::new($true))
+            [IO.File]::WriteAllText($msgFile, $commitText, [Text.UTF8Encoding]::new($false))
         }
     } else {
         # Message filter, regex with word boundaries so HOR-18196 does not also match HOR-181960..9.

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Jira to SVN log
 // @namespace    svnlog-launcher
-// @version      1.11
-// @description  Jira Cloud issue pages: "SVN log" (TortoiseSVN log filtered by the ticket key), "Commit" (TortoiseSVN commit dialog prefilled with "#KEY" + ticket title) for the working copy picked in a drop-down, and "Copy" (ticket key to the clipboard); the box can be dragged by the strip on its left and the working copy list is edited with the "wc" button; updates come from GitHub (an "Update" link appears when a newer version exists); needs the svnlog: protocol from install.ps1
+// @version      1.13
+// @description  Jira Cloud issue pages: "SVN log" (TortoiseSVN log filtered by the ticket key), "Commit" (TortoiseSVN commit dialog prefilled with "#KEY" + ticket title) for the working copy picked in a drop-down, and "Copy" (ticket key to the clipboard); the box can be dragged by the strip on its left and the working copy list is edited with the "..." button; updates come from GitHub (an "Update" link appears when a newer version exists); needs the svnlog: protocol from install.ps1
 // @match        https://vismahorizon.atlassian.net/*
 // @homepageURL  https://github.com/AndrejsStrumfs/JiraHelpers
 // @downloadURL  https://raw.githubusercontent.com/AndrejsStrumfs/JiraHelpers/main/SvnLogLauncher/svnlog.user.js
@@ -17,16 +17,18 @@
 
   // ---- Settings -------------------------------------------------------------------------------------
   // STARTING list of local working copies for the drop-down below the buttons (the first one is selected first).
-  // It is only used until you save your own list with the "wc" button in the box; that list is kept in the
+  // It is only used until you save your own list with the "..." button in the box; that list is kept in the
   // browser, wins over this one and is not touched when this script is updated.
   // `path` must be a folder on a local drive inside an SVN working copy (a sub-folder is fine too);
   // remember the doubled backslashes. `label` is only what the drop-down shows.
+  // `version` is the release number of a branch working copy (685), the word 'trunk' for the trunk working copy,
+  // or '' for folders that are not merge targets or sources (upgrade, tools).
   const WORKING_COPIES = [
-    { label: 'Source (trunk)', path: 'C:\\Projects\\FTG_SQL\\Source' },
-    { label: 'Source_690',     path: 'C:\\Projects\\FTG_SQL\\Source_690' },
-    { label: 'Source_685',     path: 'C:\\Projects\\FTG_SQL\\Source_685' },
-    { label: 'upgrade',        path: 'C:\\Projects\\FTG_SQL\\upgrade' },
-    { label: 'tools',          path: 'C:\\Projects\\FTG_SQL\\tools' },
+    { label: 'Source (trunk)', path: 'C:\\Projects\\FTG_SQL\\Source',     version: 'trunk' },
+    { label: 'Source_690',     path: 'C:\\Projects\\FTG_SQL\\Source_690', version: '690' },
+    { label: 'Source_685',     path: 'C:\\Projects\\FTG_SQL\\Source_685', version: '685' },
+    { label: 'upgrade',        path: 'C:\\Projects\\FTG_SQL\\upgrade',    version: '' },
+    { label: 'tools',          path: 'C:\\Projects\\FTG_SQL\\tools',      version: '' },
   ];
   // ---------------------------------------------------------------------------------------------------
 
@@ -36,7 +38,7 @@
   const LIST_KEY = 'svnlog.workingCopyList';
   // Launcher version this script needs (svnlog.ps1 has $LauncherVersion). It is sent with every link; a launcher
   // that is older offers its user an update. Raise it together with $LauncherVersion when the launcher files change.
-  const NEEDS_LAUNCHER = 1;
+  const NEEDS_LAUNCHER = 2;
 
   // Issue key of the issue that is currently open: full issue page, or a board/backlog side panel.
   // Jira Cloud URL forms: /browse/HOR-1, /jira/software/c/projects/HOR/issues/HOR-1, ...?selectedIssue=HOR-1
@@ -74,19 +76,27 @@
     return h ? h.textContent.trim() : '';
   }
 
-  // The working copy list: the one saved with the "wc" button (kept in this browser's localStorage for the Jira site),
+  // The working copy list: the one saved with the "..." button (kept in this browser's localStorage for the Jira site),
   // otherwise the starting list at the top of the script.
+  // `version` stays undefined for entries saved before the field existed; the editor then suggests it from the folder name.
+  const VERSION_RE = /^(?:\d{2,5}|trunk)$/;
+  function listEntry(w) {
+    const e = { label: w.label, path: w.path };
+    if (typeof w.version === 'string' && (w.version === '' || VERSION_RE.test(w.version))) e.version = w.version;
+    return e;
+  }
+
   function loadList() {
     try {
       const raw = localStorage.getItem(LIST_KEY);
       if (raw !== null) {
         const a = JSON.parse(raw);
         if (Array.isArray(a) && a.every((w) => w && typeof w.label === 'string' && typeof w.path === 'string' && w.path)) {
-          return a.map((w) => ({ label: w.label, path: w.path }));
+          return a.map(listEntry);
         }
       }
     } catch (e) { /* storage blocked or unreadable: use the starting list */ }
-    return WORKING_COPIES.map((w) => ({ label: w.label, path: w.path }));
+    return WORKING_COPIES.map(listEntry);
   }
 
   function saveList(list) {
@@ -182,6 +192,66 @@
   };
   buttons.appendChild(commitBtn);
 
+  // Ticket data for the merge, read from Jira with the page's own login: title, status and the release numbers of the
+  // Fix versions (a Fix version like 685_name means release 685; the lowest number wins when there are several).
+  async function ticketMergeInfo(key) {
+    const r = await fetch('/rest/api/2/issue/' + encodeURIComponent(key) + '?fields=summary,status,fixVersions',
+      { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+    if (!r.ok) throw new Error('Jira answered ' + r.status);
+    const j = await r.json();
+    const f = (j && j.fields) || {};
+    const names = (f.fixVersions || []).map((v) => String((v && v.name) || '').trim()).filter(Boolean);
+    const numbers = names.map((n) => /^(\d{2,5})/.exec(n)).filter(Boolean).map((m) => parseInt(m[1], 10));
+    return {
+      title: f.summary ? String(f.summary).trim() : '',
+      status: f.status && f.status.name ? String(f.status.name) : '',
+      fix: names.join(', '),
+      from: numbers.length ? Math.min.apply(null, numbers) : 0,
+    };
+  }
+
+  // "Merge": merges this ticket's trunk commits into the branch working copies from the release of the Fix version upwards.
+  // The launcher opens a window that shows the plan and asks before it changes anything; it never commits.
+  const mergeBtn = document.createElement('a');
+  mergeBtn.textContent = 'Merge';
+  mergeBtn.title = 'Merge this ticket from trunk into the release branches, from the release named in its Fix version upwards (a window shows the plan and asks first; nothing is committed)';
+  mergeBtn.style.cssText = BUTTON_CSS + 'border-left:1px solid #c1c7d0;font-weight:600;';
+  hover(mergeBtn);
+  mergeBtn.onclick = async () => {
+    const key = currentIssueKey();
+    if (!key) return;
+    const isBranch = (w) => /^\d+$/.test(w.version || '');
+    if (!workingCopies.some((w) => w.version === 'trunk') || !workingCopies.some(isBranch)) {
+      showMessage('Merge needs working copies with versions: one with the version trunk and the branches (like 685). Set them with the "..." button.');
+      openEditor();
+      return;
+    }
+    mergeBtn.textContent = 'Merge...';
+    let info = null;
+    try { info = await ticketMergeInfo(key); } catch (e) { console.warn('svnlog: could not read the ticket from Jira', e); }
+    mergeBtn.textContent = 'Merge';
+    let from = info ? info.from : 0;
+    if (!from) {
+      const why = info ? 'No release number found in the Fix versions' + (info.fix ? ' (' + info.fix + ')' : '') : 'Could not read the ticket from Jira';
+      const answer = window.prompt(why + '.\nMerge from which release (like 685) upwards? Leave empty to cancel.', '');
+      if (!answer || !answer.trim()) return;
+      if (!/^\d{2,5}$/.test(answer.trim())) { showMessage('Not a release number: ' + answer.trim()); return; }
+      from = parseInt(answer.trim(), 10);
+    }
+    if (!workingCopies.some((w) => isBranch(w) && parseInt(w.version, 10) >= from)) {
+      showMessage('No working copy with version ' + from + ' or higher. Set the versions with the "..." button.');
+      return;
+    }
+    const wcs = workingCopies.filter((w) => w.version).map((w) => w.version + '=' + w.path).join('|');
+    const parts = ['action=merge', 'from=' + from, 'wcs=' + encodeURIComponent(wcs)];
+    if (info) {
+      parts.push('status=' + encodeURIComponent(info.status), 'fix=' + encodeURIComponent(info.fix), 'title=' + encodeURIComponent(info.title));
+    }
+    parts.push('lv=' + NEEDS_LAUNCHER);
+    location.href = 'svnlog:' + key + '?' + parts.join('&');
+  };
+  buttons.appendChild(mergeBtn);
+
   // "Copy": puts the ticket key (e.g. HOR-181966) on the clipboard.
   const copyBtn = document.createElement('a');
   copyBtn.textContent = 'Copy';
@@ -212,7 +282,21 @@
   };
   buttons.appendChild(copyBtn);
 
-  // Working copy drop-down (with the "wc" button that edits the list), below the buttons.
+  // A short message line under the buttons (e.g. "Merge needs ..."); it hides itself after a while.
+  const msgRow = document.createElement('div');
+  msgRow.style.cssText =
+    'display:none;width:0;min-width:100%;box-sizing:border-box;padding:5px 8px;border-top:1px solid #c1c7d0;' +
+    'font-size:11px;line-height:1.35;color:#bf2600;background:#ffebe6;';
+  body.appendChild(msgRow);
+  let msgTimer = 0;
+  function showMessage(text) {
+    msgRow.textContent = text;
+    msgRow.style.display = 'block';
+    clearTimeout(msgTimer);
+    msgTimer = setTimeout(() => { msgRow.style.display = 'none'; }, 12000);
+  }
+
+  // Working copy drop-down (with the "..." button that edits the list), below the buttons.
   const select = document.createElement('select');
   select.style.cssText =
     'display:block;flex:1;min-width:0;box-sizing:border-box;padding:3px 4px;cursor:pointer;' +
@@ -243,7 +327,7 @@
 
   const wcBtn = document.createElement('button');
   wcBtn.type = 'button';
-  wcBtn.textContent = 'wc';
+  wcBtn.textContent = '...';
   wcBtn.title = 'Add, edit or remove the working copies in the drop-down';
   wcBtn.style.cssText =
     'flex:none;padding:3px 8px;cursor:pointer;font:600 12px -apple-system,Segoe UI,Arial,sans-serif;' +
@@ -269,7 +353,7 @@
   }
 
   // ---- Working copy editor --------------------------------------------------------------------------
-  // The "wc" button opens a dialog to add, edit and remove entries. Saving stores the list in this browser
+  // The "..." button opens a dialog to add, edit and remove entries. Saving stores the list in this browser
   // (localStorage), so it survives updates of this script. Cancel or Esc discards the changes.
   const PATH_RE = /^[A-Za-z]:\\[^"<>|*?\x00-\x1f]+$/;   // same rule as the launcher: a folder on a local drive
   const FONT = '-apple-system,Segoe UI,Arial,sans-serif';
@@ -308,10 +392,21 @@
     head.style.cssText = 'font-size:14px;font-weight:600;margin-bottom:4px;';
     const hint = document.createElement('div');
     hint.textContent = 'A name (shown in the drop-down) and the folder of an SVN working copy on a local drive, e.g. D:\\Work\\Source. Kept in this browser.';
-    hint.style.cssText = 'color:#5e6c84;margin-bottom:10px;';
+    hint.style.cssText = 'color:#5e6c84;margin-bottom:4px;';
+    const hint2 = document.createElement('div');
+    hint2.textContent = 'Version: the release number of a branch (like 685), or the word trunk for the trunk working copy; leave it empty for folders that are not branches (upgrade, tools). It is suggested from a folder named Source_<number>, you can change it.';
+    hint2.style.cssText = 'color:#5e6c84;margin-bottom:10px;';
+
+    // Release number suggested from a folder named Source_<number>; '' when the name does not tell.
+    function suggestVersion(path) {
+      const m = /(?:^|[\\/])Source_(\d+)(?:[\\/]|$)/i.exec(path.trim());
+      return m ? m[1] : '';
+    }
 
     const rowsEl = document.createElement('div');
-    function addRow(label, path) {
+    // `version` undefined = not set yet: suggested from the folder name, and kept in step while the folder is typed
+    // until the version field has been touched. A saved value (even '') is left alone.
+    function addRow(label, path, version) {
       const row = document.createElement('div');
       row.style.cssText = 'display:flex;gap:6px;align-items:center;margin-bottom:6px;';
       const l = document.createElement('input');
@@ -324,19 +419,30 @@
       p.placeholder = 'D:\\Work\\Source';
       p.value = path;
       p.style.cssText = INPUT_CSS + 'flex:1;min-width:0;';
+      const v = document.createElement('input');
+      v.type = 'text';
+      v.placeholder = 'Version';
+      v.maxLength = 5;
+      v.title = 'Release number of the branch (like 685), the word trunk for the trunk, or empty';
+      v.style.cssText = INPUT_CSS + 'flex:none;width:66px;';
+      let auto = typeof version !== 'string';
+      v.value = auto ? suggestVersion(path) : version;
+      v.oninput = () => { auto = false; };
+      p.oninput = () => { if (auto) v.value = suggestVersion(p.value); };
       const x = editorButton('\u00d7', false);
       x.title = 'Remove this working copy';
       x.style.padding = '4px 9px';
       x.onclick = () => { row.remove(); };
       row.appendChild(l);
       row.appendChild(p);
+      row.appendChild(v);
       row.appendChild(x);
       rowsEl.appendChild(row);
       return l;
     }
     function fillRows(list) {
       rowsEl.textContent = '';
-      for (const w of list) addRow(w.label, w.path);
+      for (const w of list) addRow(w.label, w.path, w.version);
     }
 
     const error = document.createElement('div');
@@ -345,7 +451,7 @@
     const bar = document.createElement('div');
     bar.style.cssText = 'display:flex;gap:6px;align-items:center;';
     const addBtn = editorButton('+ Add', false);
-    addBtn.onclick = () => { addRow('', '').focus(); };
+    addBtn.onclick = () => { addRow('', '', undefined).focus(); };
     const resetBtn = editorButton('Reset to starting list', false);
     resetBtn.title = 'Fill the rows with the starting list from the script (applied when you press Save)';
     resetBtn.onclick = () => { error.textContent = ''; fillRows(WORKING_COPIES); };
@@ -364,6 +470,7 @@
     function save() {
       const list = [];
       const seen = new Set();
+      const seenVersions = new Set();
       for (const row of rowsEl.children) {
         const inputs = row.querySelectorAll('input');
         const path = inputs[1].value.trim().replace(/\//g, '\\').replace(/\\+$/, '');
@@ -380,8 +487,20 @@
           return;
         }
         seen.add(path.toLowerCase());
+        const version = inputs[2].value.trim().toLowerCase();
+        if (version && !VERSION_RE.test(version)) {
+          error.textContent = 'Version must be a release number like 685, the word trunk, or empty: ' + version;
+          inputs[2].focus();
+          return;
+        }
+        if (version && seenVersions.has(version)) {
+          error.textContent = 'Version ' + version + ' is given to two working copies; clear it on one of them.';
+          inputs[2].focus();
+          return;
+        }
+        if (version) seenVersions.add(version);
         if (!label) label = path.split('\\').pop();
-        list.push({ label: label, path: path });
+        list.push({ label: label, path: path, version: version });
       }
       workingCopies = list;
       saveList(list);
@@ -406,12 +525,13 @@
 
     dlg.appendChild(head);
     dlg.appendChild(hint);
+    dlg.appendChild(hint2);
     dlg.appendChild(rowsEl);
     dlg.appendChild(error);
     dlg.appendChild(bar);
 
     fillRows(workingCopies);
-    if (!rowsEl.children.length) addRow('', '');
+    if (!rowsEl.children.length) addRow('', '', undefined);
     document.body.appendChild(dlg);
     dlg.showModal();
     const first = rowsEl.querySelector('input');

@@ -18,12 +18,12 @@ Jira page --(link svnlog:HOR-181966)--> Windows --> svnlog.ps1 --> TortoiseProc 
 
 | File | Purpose |
 |---|---|
-| `svnlog.ps1` | Handler for the `svnlog:` protocol. Validates the link, then starts TortoiseProc. `-DryRun` prints the command instead. |
+| `svnlog.ps1` | Handler for the `svnlog:` protocol. Validates the link, then starts TortoiseProc (log, commit) or the merge window (merge). `-DryRun` prints the command instead (for merge: runs the read-only part and stops before any change). |
 | `install.ps1` / `uninstall.ps1` | Register / remove the `svnlog:` protocol for the current user (HKCU, no admin). |
 | `setup.cmd` / `setup.ps1` | One-time setup: checks TortoiseSVN, copies the launcher to `%LOCALAPPDATA%\SvnLogLauncher\app`, runs `install.ps1`, opens the userscript's install address in Chrome. |
 | `update.cmd` | Launcher update: runs `setup.ps1 -FromGitHub`, which downloads the newest launcher files from GitHub into the same folder and registers the protocol again. Offered automatically when the Jira script needs a newer launcher. |
 | `pack.ps1` | Optional: zips the files into `dist\SvnLogLauncher.zip` for handing over without GitHub. |
-| `svnlog.user.js` | Userscript: adds a small box (bottom-left) on Jira issue pages and boards with three buttons, "SVN log", "Commit" and "Copy" (puts the ticket key, e.g. `HOR-181966`, on the clipboard; no launcher involved), and a drop-down below them to pick the local working copy the first two act on. The box can be moved by dragging the dotted strip on its left edge (double-click the strip to put it back in the bottom-left corner); the position is remembered in the browser. The small "wc" button next to the drop-down opens an editor to add, edit and remove working copies; that list is kept in the browser (`WORKING_COPIES` in the script is only the starting list). A small line under the drop-down shows the installed version and a "Check for update" link that asks GitHub at once; a green "Update to vX" button appears at the bottom of the box when a newer version is on GitHub. The launcher has no list or settings file of its own. |
+| `svnlog.user.js` | Userscript: adds a small box (bottom-left) on Jira issue pages and boards with four buttons, "SVN log", "Commit", "Merge" (see "Merging a ticket") and "Copy" (puts the ticket key, e.g. `HOR-181966`, on the clipboard; no launcher involved), and a drop-down below them to pick the local working copy the first two act on. The box can be moved by dragging the dotted strip on its left edge (double-click the strip to put it back in the bottom-left corner); the position is remembered in the browser. The small "..." button next to the drop-down opens an editor to add, edit and remove working copies (name, folder and a Version: the release number of a branch such as 685, the word `trunk` for the trunk working copy, or empty; it is suggested from a folder named `Source_<number>` and can be changed; the "Merge" button uses it, see "Merging a ticket"); that list is kept in the browser (`WORKING_COPIES` in the script is only the starting list). A small line under the drop-down shows the installed version and a "Check for update" link that asks GitHub at once; a green "Update to vX" button appears at the bottom of the box when a newer version is on GitHub. The launcher has no list or settings file of its own. |
 
 ## Install
 
@@ -36,7 +36,7 @@ Jira page --(link svnlog:HOR-181966)--> Windows --> svnlog.ps1 --> TortoiseProc 
    - opens the userscript's address (`https://raw.githubusercontent.com/AndrejsStrumfs/JiraHelpers/main/SvnLogLauncher/svnlog.user.js`) in Chrome, where Tampermonkey shows an install page. `-NoBrowser` only prints the address.
 3. Press Install on that page, open a ticket on `https://vismahorizon.atlassian.net` and click "SVN log".
    The first time, Chrome asks whether to open the app: tick "Always allow" (IT can pre-approve it with the `AutoLaunchProtocolsFromOrigins` policy).
-4. Click the small `wc` button next to the drop-down and enter your own working copy folders. They are kept in your browser. Until then the drop-down offers the starting list from the script.
+4. Click the small `...` button next to the drop-down and enter your own working copy folders. They are kept in your browser. Until then the drop-down offers the starting list from the script.
 
 By hand instead of `setup.cmd`: `.\install.ps1` registers the protocol (re-run it if the folder is moved); the userscript can also be created by pasting `svnlog.user.js` into a new Tampermonkey script.
 The script is set up for `https://vismahorizon.atlassian.net`; edit the `@match` line if the Jira address changes.
@@ -59,7 +59,7 @@ The script is set up for `https://vismahorizon.atlassian.net`; edit the `@match`
 
 ## Sharing with colleagues
 
-Send them the repository address and follow "Install" above. Everybody sets their own working copies with the `wc` button, and script updates never touch them.
+Send them the repository address and follow "Install" above. Everybody sets their own working copies with the `...` button, and script updates never touch them.
 Remove: `%LOCALAPPDATA%\SvnLogLauncher\app\uninstall.ps1`, delete that folder, delete the script in Tampermonkey.
 
 Fixed for everybody, change in the repository if needed: the Jira address (`@match` in the userscript) and the commit message format (`#KEY` + new line + title, in `svnlog.ps1`).
@@ -70,11 +70,32 @@ Without GitHub, `.\pack.ps1` makes `dist\SvnLogLauncher.zip`; unzip it and run `
 - `svnlog:HOR-181966?path=<url-encoded folder>` opens the log of that folder. This is what the userscript sends. The folder must be on a
   local drive and inside an SVN working copy (this folder or one of its parents contains `.svn`); UNC paths and anything else are refused.
 - `svnlog:HOR-181966?action=commit&path=<url-encoded folder>&title=<url-encoded title>` opens the commit window of that folder.
+- `svnlog:HOR-181966?action=merge&from=685&wcs=<url-encoded 685=C:\...\Source_685|690=...|trunk=C:\...\Source>&status=..&fix=..&title=..` opens the merge window (no `path=`);
+  `from` is the lowest release to merge into, `wcs` lists the working copies with their versions, `status`, `fix` and `title` are only shown in the window.
 - A link without `path=` is refused with an error message.
 - `&lv=<n>` (any order) is the launcher version the script needs; see "Updates".
 
 The key must match `[A-Za-z][A-Za-z0-9]{1,9}-[0-9]{1,9}`; anything else is rejected, so a crafted link cannot
 inject arguments into the TortoiseProc command line.
+
+## Merging a ticket
+
+The "Merge" button merges a finished ticket from trunk into the release branches: from the release named in the ticket's Fix version upwards (a Fix version like `685_name` means 685 and every newer branch you have, 690 and so on).
+
+Set up once, in the editor behind the `...` button: the trunk working copy gets the version `trunk`, each branch working copy its release number (`Source_685` suggests `685`), the rest stay empty.
+
+What happens on a click:
+1. The script reads the ticket's status and Fix versions from Jira with your browser login (the lowest release number wins when there are several). If no number is found it asks you for one.
+2. A console window opens and prints the plan: the ticket's commits on trunk (commit messages that name the key, whole word), and for each target branch which of them are still to merge (`svn mergeinfo --show-revs eligible`, so commits that are already merged or older than the branch are left out).
+   It warns when the Jira status is not "Waiting to Merge", and skips a branch whose folder is not the root of a working copy, belongs to another repository, or whose address says a different release than the list.
+3. You confirm. Local changes in a branch working copy are only warned about (in the plan and again before that branch is merged); they stay as they are and show up in the commit dialog next to the merge, so pick the files to commit with care. For each branch it then runs `svn update`, and `svn merge -c <revisions> <trunk address> <working copy>` (conflicts are postponed, not resolved).
+4. Without conflicts the TortoiseSVN commit dialog opens with the same message TortoiseSVN's own merge writes (taken from the real merge commits in the branches): `Merged revision(s) 264443, 264518 from Apvarsnis/trunk:`, then the original commit message of each merged revision (oldest first), each followed by a line of dots (`........`). With conflicts the "Check for modifications" window opens instead (right click > Edit conflicts) and the message is printed.
+
+It never commits and never changes anything in Jira: you review and commit in TortoiseSVN, and move the ticket on yourself.
+The trunk log is searched in the last 40000 revisions first; if nothing is found it asks whether to search the whole history.
+Commits of the ticket that do not carry the key in their message are not found; merge those by hand.
+It needs `svn.exe` (the command-line client from TortoiseSVN; found on the PATH or next to `TortoiseProc.exe`).
+Dry run without any change: `.\svnlog.ps1 "svnlog:HOR-181966?action=merge&from=685&wcs=trunk%3DC%3A%5CProjects%5CFTG_SQL%5CSource%7C685%3DC%3A%5CProjects%5CFTG_SQL%5CSource_685%7C690%3DC%3A%5CProjects%5CFTG_SQL%5CSource_690" -DryRun`.
 
 ## How the filter works
 
@@ -92,7 +113,7 @@ inject arguments into the TortoiseProc command line.
 - The message is `#KEY`, a new line, then the ticket title. It is not changed afterwards, you can edit it in the commit window.
 - The title comes from Jira's REST API, called by the button with your own Jira login in the browser (no API token needed).
   If that fails, the button falls back to the heading shown on the page; if that is not found either, only `#KEY` is filled in.
-- The title travels in the link, is written to the message file (UTF-8 with BOM, so Latvian letters survive) and never reaches a command line.
+- The title travels in the link, is written to the message file (UTF-8 without BOM: TortoiseSVN reads the file as UTF-8 so Latvian letters survive, but keeps a BOM as an invisible character at the start of the message; one real commit message carried it) and never reaches a command line.
   Message files older than a day are deleted on the next commit-button use.
 - The commit window lists the changed files of the whole working copy; you still pick the files and press OK yourself.
 
@@ -113,7 +134,9 @@ None of this has been run against the live Jira Cloud page (it is blocked in the
 - The commit button and the `action=commit` handling have not been run, not even as a dry run, and the title lookup via
   `/rest/api/2/issue/<KEY>?fields=summary` has not been tried against Jira Cloud. `.\svnlog.ps1 "svnlog:HOR-181966?action=commit&path=C%3A%5CProjects%5CFTG_SQL%5CSource&title=Test%20title" -DryRun` shows the command and message without opening anything.
 - The handler has not been run since `config.json` and `wc=` were removed (`path=` is now required); `.\svnlog.ps1 "svnlog:HOR-181966?path=C%3A%5CProjects%5CFTG_SQL%5CSource_690" -DryRun` shows what it would open.
-- The "Copy" button, the drag strip (the box starts at the bottom-left corner; drag it away if it covers something in the Jira Cloud layout) and the "wc" editor have not been run.
+- The "Copy" button, the drag strip (the box starts at the bottom-left corner; drag it away if it covers something in the Jira Cloud layout) and the "..." editor have not been run.
 - The update check and the switch of the script from `@grant none` to `GM_xmlhttpRequest` (the script now runs in Tampermonkey's sandbox) have not been run. The Update link, the GitHub address and `setup.ps1` opening it are untested; the raw address does not exist until the files are pushed to the repository.
 - The launcher update (the `lv=` check and "Update now?" dialog in `svnlog.ps1`, `update.cmd`, `setup.ps1 -FromGitHub`) has not been run. Unknown until tried: whether the update window is visible when started from the hidden handler, and whether `setup.ps1` can replace itself while running. `.\svnlog.ps1 "svnlog:HOR-181966?path=C%3A%5CProjects%5CFTG_SQL%5CSource&lv=9" -DryRun` shows the offer without any dialog.
+- The merge (the "Merge" button, `action=merge` in `svnlog.ps1`, the Version field of the `...` editor) has not been run at all, not even as a dry run, and no `svn` command of it has been tried: neither `svn log --search`, `svn mergeinfo --show-revs eligible -r`, `svn merge -c r1,r2` (comma list of revisions) nor the XML status parsing. Unknown until tried: whether the merge window is visible when started from the hidden handler, and whether the Jira REST call returns the Fix versions as described.
+  A launcher older than version 2 refuses the link with "Unknown action"; the next click on "SVN log" or "Commit" offers the update (the script now asks for launcher version 2).
 - `setup.ps1` and `setup.cmd` have never been run (running setup on the author's machine would re-register the protocol of the working install).
