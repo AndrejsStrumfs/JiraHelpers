@@ -9,10 +9,13 @@
                                           folder on a local drive inside an SVN working copy, otherwise it is refused
     svnlog:HOR-181966?action=commit&path=<url-encoded local folder>&title=<url-encoded ticket title>
                                        -> commit window of that folder with the message "#HOR-181966" + new line + title
-    svnlog:HOR-181966?action=merge&from=685&wcs=<url-encoded 685=C:\wc\Source_685|690=...|trunk=C:\wc\Source>&title=..&status=..&fix=..
+    svnlog:HOR-181966?action=merge&from=685&wcs=<url-encoded 685=C:\wc\Source_685|690=...|trunk=C:\wc\Source|upgrade=C:\wc\upgrade>&title=..&status=..&fix=..
                                        -> a console window that merges the ticket's trunk commits into every working copy whose
-                                          version is 685 or higher (version = the release number, "trunk" marks the trunk working
-                                          copy), asks for a confirmation first and never commits (see Invoke-MergeJob below)
+                                          version is 685 or higher (version = the release number, "trunk" marks a trunk working
+                                          copy, several are allowed; "upgrade" marks the upgrade scripts working copy, whose
+                                          VerNNN folders get the ticket's upgrade steps as new Solis-NNN folders, copied
+                                          not merged, one release back), asks for a
+                                          confirmation first and never commits (see Invoke-MergeJob below)
   path= is required for log and commit; the Tampermonkey userscript always sends it.
   lv=<n> (also sent by the userscript) is the launcher version the script needs. When it is higher than $LauncherVersion
   below, the user is asked whether to update the launcher now (update.cmd downloads the new files from GitHub).
@@ -32,7 +35,7 @@ $ErrorActionPreference = 'Stop'
 
 # Version of this launcher. Raise it, together with NEEDS_LAUNCHER in svnlog.user.js, whenever the launcher files
 # (svnlog.ps1 and friends) change in a way that colleagues must get; they are then offered the update on their next click.
-$LauncherVersion = 2
+$LauncherVersion = 3
 
 function Write-Log([string]$Message) {
     try {
@@ -198,6 +201,287 @@ function Get-WcState([string]$WcPath) {
     return [pscustomobject]@{ Changed = $changed; Conflicts = $conflicts }
 }
 
+# One thing to do: a merge into a branch working copy of Source (Kind 'merge'), or new step folders in a VerNNN folder of the
+# upgrade working copy (Kind 'copy', no svn merge involved).
+# Title is shown in the plan, Path is the folder merged into / added to (and committed), SourceUrl/SourceRel are the address
+# merged from (SourceRel = the same without the leading ^/, as TortoiseSVN writes it in the message), Log = the ticket's commits
+# that the commit message is made from, Extra = more than one step back (upgrade only), TargetUrl and Steps = the address of the
+# VerNNN folder and the step folders to create there (upgrade only).
+function New-PlanItem([string]$Title, [string]$Path, [int]$Number, [string]$SourceUrl, [string]$SourceRel, [string]$Problem) {
+    return [pscustomobject]@{
+        Title = $Title; Number = $Number; Path = $Path; SourceUrl = $SourceUrl; SourceRel = $SourceRel; Problem = $Problem
+        Note = ''; Revs = @(); Skipped = @(); Local = 0; Log = @(); Extra = $false
+        Kind = 'merge'; TargetUrl = ''; Steps = @()
+    }
+}
+
+# Is there anything to do for this plan item?
+function Test-ItemHasWork($Item) {
+    if ($Item.Problem) { return $false }
+    if ($Item.Kind -eq 'copy') { return (@($Item.Steps).Count -gt 0) }
+    return (@($Item.Revs).Count -gt 0)
+}
+
+# Address of a working copy folder inside its repository without the leading ^/ (Apvarsnis/trunk).
+function Get-RepoPath([string]$Path, [string]$Url) {
+    $rel = Get-SvnItem 'relative-url' $Path
+    if ($rel) { return ($rel -replace '^\^/', '').Trim('/') }
+    $root = Get-SvnItem 'repos-root-url' $Path
+    if ($root -and $Url.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { return $Url.Substring($root.Length).Trim('/') }
+    return $Url
+}
+
+# Commits in the upgrade repository whose message names the ticket (whole word), oldest first. Versions = the plain VerNNN folders
+# (numbers) the commit changed, Files = the files it changed there (Ver, Path inside the repository, Action).
+# IsMerge marks merge commits ("Merged revision(s) ..."): they copy the original message, key included.
+function Get-UpgradeRevisions([string]$UpgradeUrl, [string]$UpgradeRel, [string]$Key, [int]$Low) {
+    $xmlLines = @(Invoke-Svn @('log', '--xml', '-v', '--search', $Key, '-r', ('HEAD:{0}' -f $Low), $UpgradeUrl))
+    if ($script:SvnExit -ne 0) { throw "svn log failed on $UpgradeUrl" }
+    $doc = [xml]($xmlLines -join "`n")
+    $re = '\b' + [regex]::Escape($Key) + '\b'
+    $verRe = '^' + [regex]::Escape('/' + $UpgradeRel.Trim('/')) + '/Ver(\d{2,5})(?:/|$)'
+    $list = New-Object System.Collections.ArrayList
+    foreach ($e in $doc.log.logentry) {
+        if (-not $e) { continue }
+        $msg = [string]$e.msg
+        if (-not [regex]::IsMatch($msg, $re, 'IgnoreCase')) { continue }
+        $versions = @()
+        $files = @()
+        foreach ($p in @($e.paths.path)) {
+            if ($null -eq $p) { continue }
+            $pathText = [string]$p.InnerText
+            $m = [regex]::Match($pathText, $verRe, 'IgnoreCase')
+            if (-not $m.Success) { continue }
+            $v = [int]$m.Groups[1].Value
+            if ($versions -notcontains $v) { $versions += $v }
+            if ([string]$p.GetAttribute('kind') -eq 'file') {
+                $files += [pscustomobject]@{ Ver = $v; Path = $pathText; Action = [string]$p.GetAttribute('action') }
+            }
+        }
+        $isMerge = (($msg -replace ('^' + [char]0xFEFF + '+'), '').TrimStart() -match '^Merged revision')
+        [void]$list.Add([pscustomobject]@{
+            Rev = [int]$e.revision; Author = [string]$e.author; Date = (([string]$e.date) + '          ').Substring(0, 10).Trim()
+            Msg = $msg; Versions = $versions; Files = $files; IsMerge = [bool]$isMerge
+        })
+    }
+    return @($list | Sort-Object Rev)
+}
+
+# Entries of a repository folder listing (svn list --xml): Name (a relative path with -Recursive) and Kind (file or dir).
+# svn's exit code is left in $script:SvnExit (the result is empty then).
+function Get-SvnList([string]$Url, [switch]$Recursive) {
+    $a = @('list', '--xml', '--non-interactive')
+    if ($Recursive) { $a += '-R' }
+    $a += $Url
+    $xmlLines = @(Invoke-Svn $a)
+    if ($script:SvnExit -ne 0) { return @() }
+    $doc = [xml]($xmlLines -join "`n")
+    $out = @()
+    foreach ($en in $doc.lists.list.entry) {
+        if ($null -eq $en) { continue }
+        $out += [pscustomobject]@{ Name = [string]$en.name; Kind = [string]$en.kind }
+    }
+    return $out
+}
+
+# Address of a file or folder below Base; every path segment is URL-encoded.
+function Join-SvnUrl([string]$Base, [string[]]$Segments) {
+    $u = $Base.TrimEnd('/')
+    foreach ($seg in $Segments) { $u += '/' + [Uri]::EscapeDataString($seg) }
+    return $u
+}
+
+# Highest step number (Solis-NNN) in a VerNNN folder: in the repository (HEAD) and in the working copy folder, where
+# folders that are only local so far count too.
+function Get-MaxStep([string]$VerUrl, [string]$VerPath) {
+    $max = 0
+    $list = @(Get-SvnList $VerUrl)
+    if ($script:SvnExit -ne 0) { throw "svn list failed for $VerUrl" }
+    foreach ($en in $list) {
+        if ($en.Kind -eq 'dir' -and $en.Name -match '^Solis-(\d+)') { $max = [Math]::Max($max, [int]$Matches[1]) }
+    }
+    if (Test-Path -LiteralPath $VerPath -PathType Container) {
+        foreach ($d in @(Get-ChildItem -LiteralPath $VerPath -Directory)) {
+            if ($d.Name -match '^Solis-(\d+)') { $max = [Math]::Max($max, [int]$Matches[1]) }
+        }
+    }
+    return $max
+}
+
+# The upgrade scripts of the ticket. All releases are folders (Ver685, Ver690, ...) inside the one upgrade working copy, so the
+# targets come from its directory structure. This does not use svn merge: the ticket's commits are grouped by the plain VerNNN
+# folder they changed (the source release), the step folders (Solis-NNN) whose files they touched are looked at, and for each
+# release folder older than the source and not older than the Fix version release ($From) the plan is one NEW step folder per
+# source step, numbered after the highest Solis-NNN there and keeping the part of the name after the number, with the touched
+# files copied into it. The nearest older release is the normal target; any release further back is flagged Extra: it is only
+# done after a typed confirmation, because putting upgrade steps more than one step back is strongly discouraged. A release folder
+# that already has commits of the ticket (the original ones or an earlier copy) is not touched again.
+# Returns Items (plan items) and Info (lines for the plan).
+function Get-UpgradePlan([string]$UpPath, [string]$Key, [int]$From, [int]$Low) {
+    $items = @()
+    $info = @()
+    $problem = ''
+    $upUrl = $null
+    if (-not (Test-Path -LiteralPath $UpPath -PathType Container)) {
+        $problem = 'the folder does not exist on this PC'
+    } else {
+        $upUrl = Get-SvnItem 'url' $UpPath
+        $root = Get-SvnItem 'wc-root' $UpPath
+        if (-not $upUrl) { $problem = 'not an SVN working copy' }
+        elseif ($root -and ($root.TrimEnd('\') -ine $UpPath.TrimEnd('\'))) { $problem = "not the root of its working copy (the root is $root)" }
+    }
+    $numbers = @()
+    if (-not $problem) {
+        $numbers = @(Get-ChildItem -LiteralPath $UpPath -Directory | Where-Object { $_.Name -match '^Ver\d{2,5}$' } |
+            ForEach-Object { [int]$_.Name.Substring(3) } | Sort-Object -Descending)
+        if ($numbers.Count -eq 0) { $problem = 'no release folders (Ver685, Ver690, ...) found in it' }
+    }
+    if ($problem) {
+        $items += New-PlanItem 'upgrade' $UpPath 0 '' '' $problem
+        return [pscustomobject]@{ Items = $items; Info = $info }
+    }
+
+    $upUrl = $upUrl.TrimEnd('/')
+    $upRel = Get-RepoPath $UpPath $upUrl
+    $found = @(Get-UpgradeRevisions $upUrl $upRel $Key $Low)
+    $mergeCommits = @($found | Where-Object { $_.IsMerge })
+    $own = @($found | Where-Object { -not $_.IsMerge })
+    $plain = @($own | Where-Object { $_.Versions.Count -gt 0 })
+    $other = @($own | Where-Object { $_.Versions.Count -eq 0 })
+    if ($found.Count -eq 0) { $info += ('No commit of {0} in the upgrade repository (r{1} to HEAD).' -f $Key, $Low) }
+    if ($mergeCommits.Count -gt 0) { $info += ('Upgrade merge commits that mention {0} are not used as a source: {1}' -f $Key, (Format-Revs ($mergeCommits | ForEach-Object { $_.Rev }))) }
+    if ($other.Count -gt 0) { $info += ('Commits of {0} that changed no plain VerNNN folder are left alone: {1}' -f $Key, (Format-Revs ($other | ForEach-Object { $_.Rev }))) }
+
+    $sources = @($plain | ForEach-Object { $_.Versions } | Sort-Object -Unique)
+    foreach ($s in $sources) {
+        $group = @($plain | Where-Object { $_.Versions -contains $s })
+        $info += ('Upgrade commits of {0} in Ver{1}: {2}' -f $Key, $s, (Format-Revs ($group | ForEach-Object { $_.Rev })))
+
+        # The files the commits changed in Ver<s>, per step folder; files outside the Solis steps (reports, data_add, ...) are only listed.
+        $stepRe = '^' + [regex]::Escape(('/{0}/Ver{1}/' -f $upRel, $s)) + '(Solis-\d+[^/]*)/(.+)$'
+        $touched = [ordered]@{}
+        $outside = @()
+        foreach ($c in $group) {
+            foreach ($f in @($c.Files | Where-Object { $_.Ver -eq $s -and $_.Action -ne 'D' })) {
+                $m = [regex]::Match([string]$f.Path, $stepRe, 'IgnoreCase')
+                if ($m.Success) {
+                    $stepName = $m.Groups[1].Value
+                    $rel = $m.Groups[2].Value
+                    if (-not $touched.Contains($stepName)) { $touched[$stepName] = @() }
+                    if ($touched[$stepName] -notcontains $rel) { $touched[$stepName] += $rel }
+                } elseif ($outside -notcontains $f.Path) {
+                    $outside += $f.Path
+                }
+            }
+        }
+        if ($outside.Count -gt 0) { $info += ('Files of {0} in Ver{1} outside the Solis step folders are not copied: {2}' -f $Key, $s, ($outside -join ', ')) }
+
+        # Only files that still exist in the repository are copied (current content).
+        $srcSteps = @()
+        $stepNames = @($touched.Keys | Sort-Object { [int]([regex]::Match($_, '^Solis-(\d+)').Groups[1].Value) })
+        foreach ($stepName in $stepNames) {
+            $stepUrl = Join-SvnUrl ('{0}/Ver{1}' -f $upUrl, $s) @($stepName)
+            $headFiles = @(Get-SvnList $stepUrl -Recursive)
+            if ($script:SvnExit -ne 0) { $info += ('{0} in Ver{1} could not be listed (deleted?), left out.' -f $stepName, $s); continue }
+            $exist = @{}
+            foreach ($h in $headFiles) { if ($h.Kind -eq 'file') { $exist[$h.Name.ToLowerInvariant()] = $h.Name } }
+            $files = @()
+            foreach ($rel in $touched[$stepName]) {
+                if ($exist.ContainsKey($rel.ToLowerInvariant())) { $files += $exist[$rel.ToLowerInvariant()] }
+            }
+            if ($files.Count -eq 0) { $info += ('{0} in Ver{1}: none of the files the commits touched exist any more, left out.' -f $stepName, $s); continue }
+            $suffix = ''
+            if ($stepName -match '^Solis-\d+(.*)$') { $suffix = $Matches[1] }
+            $srcSteps += [pscustomobject]@{ From = $stepName; Suffix = $suffix; Files = $files }
+        }
+        if ($srcSteps.Count -eq 0) {
+            $info += ('Ver{0}: the commits changed no step file that could be copied.' -f $s)
+            continue
+        }
+
+        $older = @($numbers | Where-Object { $_ -lt $s })
+        $made = 0
+        for ($i = 0; $i -lt $older.Count; $i++) {
+            $n = $older[$i]
+            if ($n -lt $From) { break }
+            $item = New-PlanItem ('upgrade Ver{0}' -f $n) (Join-Path $UpPath ('Ver{0}' -f $n)) $n ('{0}/Ver{1}' -f $upUrl, $s) ('{0}/Ver{1}' -f $upRel, $s) ''
+            $item.Kind = 'copy'
+            $item.TargetUrl = ('{0}/Ver{1}' -f $upUrl, $n)
+            $item.Note = ('from Ver{0}' -f $s)
+            $item.Log = $group
+            $item.Extra = ($i -gt 0)
+            $item.Revs = @($group | ForEach-Object { $_.Rev })
+            $present = @($found | Where-Object { $_.Versions -contains $n })
+            if ($present.Count -gt 0) {
+                $item.Skipped = @($present | ForEach-Object { $_.Rev })
+            } else {
+                $max = Get-MaxStep $item.TargetUrl $item.Path
+                $steps = @()
+                foreach ($st in $srcSteps) {
+                    $max++
+                    $steps += [pscustomobject]@{ From = $st.From; Suffix = $st.Suffix; Files = $st.Files; Preview = ('Solis-{0:D3}{1}' -f $max, $st.Suffix) }
+                }
+                $item.Steps = $steps
+            }
+            $item.Local = (Get-WcState $item.Path).Changed
+            $items += $item
+            $made++
+        }
+        if ($made -eq 0) { $info += ('Ver{0}: no older release folder from release {1} upwards, nothing to copy back.' -f $s, $From) }
+    }
+    return [pscustomobject]@{ Items = $items; Info = $info }
+}
+
+# Creates the new step folders of a copy item in its VerNNN folder (called after svn update): the number is the highest in the
+# folder plus one (checked again here), the files are exported from the repository exactly as stored (their current content)
+# and the new folders are added to the working copy; then the commit dialog opens, with the original messages of the ticket's
+# commits as the message. Returns the result line for the final summary.
+function Invoke-CopySteps($Item, [string]$Key, [string]$TortoiseProc, [string]$MsgDir) {
+    $max = Get-MaxStep $Item.TargetUrl $Item.Path
+    $made = @()
+    foreach ($st in @($Item.Steps)) {
+        $max++
+        $name = 'Solis-{0:D3}{1}' -f $max, $st.Suffix
+        $dir = Join-Path $Item.Path $name
+        Write-Host ('new step folder {0}  <-  {1}' -f $name, $st.From)
+        [void](New-Item -ItemType Directory -Path $dir)
+        foreach ($rel in @($st.Files)) {
+            $dst = Join-Path $dir ($rel -replace '/', '\')
+            $dstDir = Split-Path -Parent $dst
+            if (-not (Test-Path -LiteralPath $dstDir -PathType Container)) { [void](New-Item -ItemType Directory -Path $dstDir -Force) }
+            $srcUrl = Join-SvnUrl $Item.SourceUrl (@($st.From) + @($rel -split '/'))
+            Write-Host ('  {0}' -f $rel)
+            Invoke-SvnLive @('export', '--force', '--non-interactive', $srcUrl, $dst)
+            if ($script:SvnExit -ne 0) {
+                Write-Host ('Exporting {0} failed, see above. Check the working copy before going on.' -f $rel) -ForegroundColor Red
+                return ('{0}: copying {1} failed, check the working copy' -f $Item.Title, $rel)
+            }
+        }
+        Invoke-SvnLive @('add', '--non-interactive', $dir)
+        if ($script:SvnExit -ne 0) {
+            Write-Host ('svn add of {0} failed, see above. Check the working copy before going on.' -f $name) -ForegroundColor Red
+            return ('{0}: svn add of {1} failed, check the working copy' -f $Item.Title, $name)
+        }
+        $made += $name
+    }
+    Write-Log "Added $($made -join ', ') to $($Item.Path) for $Key"
+
+    $texts = @()
+    foreach ($c in @($Item.Log)) {
+        $t = ([string]$c.Msg -replace ('^' + [char]0xFEFF + '+'), '').Trim()
+        if ($t) {
+            $t = $t -replace "`r?`n", "`r`n"
+            if ($texts -notcontains $t) { $texts += $t }
+        }
+    }
+    $text = ($texts -join "`r`n`r`n") + "`r`n"
+    $msgFile = Join-Path $MsgDir ('mergemsg-{0}-{1}-{2}.txt' -f $Key, ($Item.Title -replace '[^A-Za-z0-9]+', '-'), (Get-Date -Format 'yyyyMMddHHmmssfff'))
+    [IO.File]::WriteAllText($msgFile, $text, [Text.UTF8Encoding]::new($false))
+    Write-Host ('Added {0} new step folder(s): {1}. The commit dialog is opening.' -f $made.Count, ($made -join ', ')) -ForegroundColor Green
+    Start-Process -FilePath $TortoiseProc -ArgumentList ('/command:commit /path:"{0}" /logmsgfile:"{1}"' -f $Item.Path, $msgFile)
+    return ('{0}: {1} new step folder(s) added ({2}), commit dialog opened' -f $Item.Title, $made.Count, ($made -join ', '))
+}
+
 function Invoke-MergeJob($Job) {
     [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
     $key = ([string]$Job.key).ToUpperInvariant()
@@ -210,7 +494,7 @@ function Invoke-MergeJob($Job) {
     Write-Log "Merge: $key from release $from"
 
     Write-Host ''
-    Write-Host ('Merge of {0} from trunk into the release branches' -f $key) -ForegroundColor Cyan
+    Write-Host ('Merge of {0} into the release branches' -f $key) -ForegroundColor Cyan
     if ($title) { Write-Host "Title:         $title" }
     if ($fix) { Write-Host "Fix versions:  $fix  (merging into release $from and higher)" }
     else { Write-Host "Merging into release $from and higher" }
@@ -221,33 +505,43 @@ function Invoke-MergeJob($Job) {
         }
     }
 
-    # The trunk working copy (version "trunk"): only its address is used, as the source of the merge.
+    # The trunk working copy (version "trunk"): only its address is used, as the source of the merge. Several folders may be
+    # marked trunk; the first usable one is taken (the userscript sends the one chosen in the drop-down first).
     $trunks = @($entries | Where-Object { $_.version -eq 'trunk' })
-    if ($trunks.Count -ne 1) { throw 'The working copy list needs exactly one entry with the version "trunk" (set it with the "..." button in Jira).' }
-    $trunkPath = [string]$trunks[0].path
-    $trunkUrl = Get-SvnItem 'url' $trunkPath
-    if (-not $trunkUrl) { throw "The folder marked as trunk is not an SVN working copy: $trunkPath" }
-    if ($trunkUrl -notmatch '/trunk/?$') { throw "The folder marked as trunk does not come from a trunk address: $trunkPath is $trunkUrl" }
-    $trunkUrl = $trunkUrl.TrimEnd('/')
+    if ($trunks.Count -eq 0) { throw 'The working copy list needs an entry with the version "trunk" (set it with the "..." button in Jira).' }
+    $upgrades = @($entries | Where-Object { $_.version -eq 'upgrade' })
+    if ($upgrades.Count -gt 1) { throw 'The working copy list has more than one entry with the version "upgrade"; keep it on one (set it with the "..." button in Jira).' }
+    $trunkPath = $null
+    $trunkUrl = $null
+    $trunkProblems = @()
+    foreach ($tw in $trunks) {
+        $candidate = [string]$tw.path
+        $candidateUrl = Get-SvnItem 'url' $candidate
+        if (-not $candidateUrl) { $trunkProblems += "$candidate is not an SVN working copy"; continue }
+        if ($candidateUrl -notmatch '/trunk/?$') { $trunkProblems += "$candidate does not come from a trunk address ($candidateUrl)"; continue }
+        $trunkPath = $candidate
+        $trunkUrl = $candidateUrl.TrimEnd('/')
+        break
+    }
+    if (-not $trunkPath) { throw ('No usable trunk working copy: ' + ($trunkProblems -join '; ')) }
     $trunkRoot = Get-SvnItem 'repos-root-url' $trunkPath
     # Address of trunk inside the repository without the leading ^/ (Apvarsnis/trunk), as TortoiseSVN writes it in merge messages.
-    $trunkRel = Get-SvnItem 'relative-url' $trunkPath
-    if ($trunkRel) { $trunkRel = $trunkRel -replace '^\^/', '' }
-    elseif ($trunkRoot -and $trunkUrl.StartsWith($trunkRoot, [StringComparison]::OrdinalIgnoreCase)) { $trunkRel = $trunkUrl.Substring($trunkRoot.Length).Trim('/') }
-    else { $trunkRel = $trunkUrl }
+    $trunkRel = Get-RepoPath $trunkPath $trunkUrl
     $head = Get-SvnItem 'revision' $trunkUrl
     if (-not $head -or $head -notmatch '^\d+$') { throw "Could not read the head revision of $trunkUrl" }
     Write-Host "Source:        $trunkUrl"
+    if ($trunks.Count -gt 1) { Write-Host ("               (working copy {0}; {1} folders are marked trunk, the first usable one is used)" -f $trunkPath, $trunks.Count) }
 
     # Targets: branch working copies with version >= from, lowest first.
     $branches = @($entries | Where-Object { ([string]$_.version) -match '^\d+$' } | Sort-Object { [int]$_.version })
     $targets = @($branches | Where-Object { [int]$_.version -ge $from })
     $below = @($branches | Where-Object { [int]$_.version -lt $from })
-    if ($targets.Count -eq 0) { throw "The working copy list has no entry with version $from or higher (set versions with the `"...`" button in Jira)." }
+    if ($targets.Count -eq 0 -and $upgrades.Count -eq 0) { throw "The working copy list has no entry with version $from or higher (set versions with the `"...`" button in Jira)." }
+    if ($targets.Count -eq 0) { Write-Host "No branch working copy with version $from or higher in the list; only the upgrade folders are handled." -ForegroundColor Yellow }
 
     $plan = @()
     foreach ($t in $targets) {
-        $item = [pscustomobject]@{ Version = [int]$t.version; Path = ([string]$t.path); Problem = ''; Revs = @(); Skipped = @(); Local = 0 }
+        $item = New-PlanItem ([string]$t.version) ([string]$t.path) ([int]$t.version) $trunkUrl $trunkRel ''
         if (-not (Test-Path -LiteralPath $item.Path -PathType Container)) {
             $item.Problem = 'the folder does not exist on this PC'
         } else {
@@ -256,7 +550,7 @@ function Invoke-MergeJob($Job) {
             if (-not $url) { $item.Problem = 'not an SVN working copy' }
             elseif ($root -and ($root.TrimEnd('\') -ine $item.Path.TrimEnd('\'))) { $item.Problem = "not the root of its working copy (the root is $root)" }
             elseif ((Get-SvnItem 'repos-root-url' $item.Path) -ne $trunkRoot) { $item.Problem = 'belongs to another repository than the trunk' }
-            elseif ($url -match '/Source_(\d+)/?$' -and [int]$Matches[1] -ne $item.Version) { $item.Problem = "its address ($url) says release $($Matches[1]), but the list says $($item.Version)" }
+            elseif ($url -match '/Source_(\d+)/?$' -and [int]$Matches[1] -ne $item.Number) { $item.Problem = "its address ($url) says release $($Matches[1]), but the list says $($item.Number)" }
         }
         $plan += $item
     }
@@ -273,31 +567,65 @@ function Invoke-MergeJob($Job) {
             $revs = @(Get-TicketRevisions $trunkUrl $key $low)
         }
     }
-    if ($revs.Count -eq 0) { throw "No commit message on trunk mentions $key." }
+    if ($revs.Count -eq 0) {
+        # A ticket may only have upgrade scripts; with an upgrade working copy in the list that is fine.
+        if ($upgrades.Count -eq 0) { throw "No commit message on trunk mentions $key." }
+        Write-Host ''
+        Write-Host "No commit message on trunk mentions $key (only the upgrade folders are looked at)." -ForegroundColor Yellow
+    } else {
+        Write-Host ''
+        Write-Host ('Commits of {0} on trunk ({1}):' -f $key, $revs.Count)
+        foreach ($r in $revs) {
+            $first = (([string]$r.Msg) -split "`r?`n")[0].Trim()
+            if ($first.Length -gt 70) { $first = $first.Substring(0, 70) + '...' }
+            Write-Host ('  r{0}  {1}  {2}  {3}' -f $r.Rev, $r.Date, $r.Author, $first)
+        }
+        $lowRev = [int](($revs | Measure-Object -Property Rev -Minimum).Minimum)
 
-    Write-Host ''
-    Write-Host ('Commits of {0} on trunk ({1}):' -f $key, $revs.Count)
-    foreach ($r in $revs) {
-        $first = (([string]$r.Msg) -split "`r?`n")[0].Trim()
-        if ($first.Length -gt 70) { $first = $first.Substring(0, 70) + '...' }
-        Write-Host ('  r{0}  {1}  {2}  {3}' -f $r.Rev, $r.Date, $r.Author, $first)
+        foreach ($item in $plan) {
+            if ($item.Problem) { continue }
+            $eligible = @(Get-EligibleRevisions $trunkUrl $item.Path $lowRev)
+            $item.Log = $revs
+            $item.Revs = @($revs | Where-Object { $eligible -contains $_.Rev } | ForEach-Object { $_.Rev })
+            $item.Skipped = @($revs | Where-Object { $eligible -notcontains $_.Rev } | ForEach-Object { $_.Rev })
+            $item.Local = (Get-WcState $item.Path).Changed
+        }
     }
-    $lowRev = [int](($revs | Measure-Object -Property Rev -Minimum).Minimum)
 
-    foreach ($item in $plan) {
-        if ($item.Problem) { continue }
-        $eligible = @(Get-EligibleRevisions $trunkUrl $item.Path $lowRev)
-        $item.Revs = @($revs | Where-Object { $eligible -contains $_.Rev } | ForEach-Object { $_.Rev })
-        $item.Skipped = @($revs | Where-Object { $eligible -notcontains $_.Rev } | ForEach-Object { $_.Rev })
-        $item.Local = (Get-WcState $item.Path).Changed
+    # The upgrade scripts: the VerNNN folders of the working copy marked "upgrade".
+    $upInfo = @()
+    if ($upgrades.Count -eq 1) {
+        Write-Host ''
+        Write-Host ('Searching the upgrade log for {0} (r{1} to HEAD) ...' -f $key, $low)
+        $up = Get-UpgradePlan ([string]$upgrades[0].path) $key $from $low
+        $plan += @($up.Items)
+        $upInfo = @($up.Info)
     }
 
     Write-Host ''
     Write-Host 'Plan:' -ForegroundColor Cyan
     foreach ($item in $plan) {
-        Write-Host ('  {0}  {1}' -f $item.Version, $item.Path)
+        $text = '  {0}  {1}' -f $item.Title, $item.Path
+        if ($item.Note) { $text += ('  ({0})' -f $item.Note) }
+        Write-Host $text
         if ($item.Problem) {
             Write-Host ('       SKIPPED: {0}' -f $item.Problem) -ForegroundColor Yellow
+        } elseif ($item.Kind -eq 'copy') {
+            if (@($item.Steps).Count -eq 0) {
+                if ($item.Skipped.Count -gt 0) {
+                    Write-Host ('       nothing to add: this release folder already has commits of the ticket ({0})' -f (Format-Revs $item.Skipped))
+                } else {
+                    Write-Host '       nothing to add'
+                }
+            } else {
+                foreach ($stp in @($item.Steps)) {
+                    Write-Host ('       new step folder {0}  <-  {1}: {2}' -f $stp.Preview, $stp.From, (@($stp.Files) -join ', '))
+                }
+                Write-Host '       (no svn merge: the step files are copied as they are in the repository now; the number is checked again after svn update)'
+                if ($item.Extra) {
+                    Write-Host '       MORE THAN ONE STEP BACK: adding upgrade steps this far back is strongly discouraged. It is only done if you confirm it below.' -ForegroundColor Yellow
+                }
+            }
         } elseif ($item.Revs.Count -eq 0) {
             Write-Host '       nothing to merge: every commit is already merged or older than the branch'
         } else {
@@ -311,13 +639,27 @@ function Invoke-MergeJob($Job) {
     if ($below.Count -gt 0) {
         Write-Host ('  Not touched (version below {0}): {1}' -f $from, (($below | ForEach-Object { $_.version }) -join ', '))
     }
+    foreach ($line in $upInfo) { Write-Host ('  ' + $line) }
 
-    $toDo = @($plan | Where-Object { -not $_.Problem -and $_.Revs.Count -gt 0 })
+    $toDo = @($plan | Where-Object { (Test-ItemHasWork $_) -and -not $_.Extra })
+    $extras = @($plan | Where-Object { (Test-ItemHasWork $_) -and $_.Extra })
+    if ($DryRun) {
+        Write-Host ''
+        if ($toDo.Count + $extras.Count -eq 0) { Write-Host 'Nothing to merge.' }
+        Write-Host 'Dry run: nothing was changed.'
+        return
+    }
+    # Upgrade steps more than one release back need their own typed confirmation (the release number), never a plain Y.
+    foreach ($x in $extras) {
+        Write-Host ''
+        Write-Host ('{0} is more than one step back from the release the upgrade steps were committed to. Adding upgrade steps that far back is strongly discouraged.' -f $x.Title) -ForegroundColor Yellow
+        $answer = Read-Host ('Type {0} to add the new step folder(s) to {1} anyway, or just press Enter to skip it' -f $x.Number, $x.Title)
+        if ($answer.Trim() -eq [string]$x.Number) { $toDo += $x } else { Write-Host ('Skipped {0}.' -f $x.Title) }
+    }
     if ($toDo.Count -eq 0) { Write-Host ''; Write-Host 'Nothing to merge.'; return }
-    if ($DryRun) { Write-Host ''; Write-Host 'Dry run: nothing was changed.'; return }
 
     Write-Host ''
-    if (-not (Read-YesNo ('Update the {0} working copy(ies) above to HEAD and merge the commits?' -f $toDo.Count))) {
+    if (-not (Read-YesNo ('Update the {0} working copy(ies) above to HEAD and merge / add the steps?' -f $toDo.Count))) {
         Write-Host 'Cancelled, nothing was changed.'
         return
     }
@@ -328,7 +670,7 @@ function Invoke-MergeJob($Job) {
     $results = @()
     foreach ($item in $toDo) {
         Write-Host ''
-        Write-Host ('=== {0}  {1}' -f $item.Version, $item.Path) -ForegroundColor Cyan
+        Write-Host ('=== {0}  {1}' -f $item.Title, $item.Path) -ForegroundColor Cyan
 
         $st = Get-WcState $item.Path
         if ($st.Changed -gt 0) {
@@ -339,15 +681,20 @@ function Invoke-MergeJob($Job) {
         Invoke-SvnLive @('update', '--non-interactive', $item.Path)
         if ($script:SvnExit -ne 0) {
             Write-Host 'SKIPPED: svn update failed.' -ForegroundColor Red
-            $results += ('{0}: skipped, svn update failed' -f $item.Version)
+            $results += ('{0}: skipped, svn update failed' -f $item.Title)
+            continue
+        }
+
+        if ($item.Kind -eq 'copy') {
+            $results += (Invoke-CopySteps $item $key $tp $msgDir)
             continue
         }
 
         Write-Host ('svn merge {0} ...' -f (Format-Revs $item.Revs))
-        Invoke-SvnLive @('merge', '--non-interactive', '--accept', 'postpone', '-c', ($item.Revs -join ','), $trunkUrl, $item.Path)
+        Invoke-SvnLive @('merge', '--non-interactive', '--accept', 'postpone', '-c', ($item.Revs -join ','), $item.SourceUrl, $item.Path)
         if ($script:SvnExit -ne 0) {
             Write-Host 'The merge reported an error, see above. Check the working copy before going on.' -ForegroundColor Red
-            $results += ('{0}: svn merge failed, check the working copy' -f $item.Version)
+            $results += ('{0}: svn merge failed, check the working copy' -f $item.Title)
             continue
         }
         Write-Log "Merged $(Format-Revs $item.Revs) of $key into $($item.Path)"
@@ -355,25 +702,25 @@ function Invoke-MergeJob($Job) {
         $after = Get-WcState $item.Path
         # The message TortoiseSVN's own merge writes: "Merged revision(s) 1, 2 from Apvarsnis/trunk:", then the commit message
         # of each merged revision (oldest first) followed by a line of dots.
-        $lines = @('Merged revision(s) ' + ($item.Revs -join ', ') + ' from ' + $trunkRel + ':')
+        $lines = @('Merged revision(s) ' + ($item.Revs -join ', ') + ' from ' + $item.SourceRel + ':')
         foreach ($rev in $item.Revs) {
-            $c = $revs | Where-Object { $_.Rev -eq $rev } | Select-Object -First 1
-            $lines += (([string]$c.Msg -replace '^﻿+', '').Trim() -replace "`r?`n", "`r`n")
+            $c = $item.Log | Where-Object { $_.Rev -eq $rev } | Select-Object -First 1
+            $lines += (([string]$c.Msg -replace ('^' + [char]0xFEFF + '+'), '').Trim() -replace "`r?`n", "`r`n")
             $lines += '........'
         }
         $text = ($lines -join "`r`n") + "`r`n"
-        $msgFile = Join-Path $msgDir ('mergemsg-{0}-{1}-{2}.txt' -f $key, $item.Version, (Get-Date -Format 'yyyyMMddHHmmssfff'))
+        $msgFile = Join-Path $msgDir ('mergemsg-{0}-{1}-{2}.txt' -f $key, ($item.Title -replace '[^A-Za-z0-9]+', '-'), (Get-Date -Format 'yyyyMMddHHmmssfff'))
         [IO.File]::WriteAllText($msgFile, $text, [Text.UTF8Encoding]::new($false))
 
         if ($after.Conflicts -gt 0) {
             Write-Host ('{0} conflict(s). Resolve them in the "Check for modifications" window that opens (right click > Edit conflicts), then commit with this message:' -f $after.Conflicts) -ForegroundColor Yellow
             Write-Host $text
             Start-Process -FilePath $tp -ArgumentList ('/command:repostatus /path:"{0}"' -f $item.Path)
-            $results += ('{0}: merged with {1} conflict(s), resolve them, then commit' -f $item.Version, $after.Conflicts)
+            $results += ('{0}: merged with {1} conflict(s), resolve them, then commit' -f $item.Title, $after.Conflicts)
         } else {
             Write-Host ('Merged, {0} changed item(s) in the working copy now ({1} were there before). The commit dialog is opening.' -f $after.Changed, $st.Changed) -ForegroundColor Green
             Start-Process -FilePath $tp -ArgumentList ('/command:commit /path:"{0}" /logmsgfile:"{1}"' -f $item.Path, $msgFile)
-            $results += ('{0}: merged, commit dialog opened' -f $item.Version)
+            $results += ('{0}: merged, commit dialog opened' -f $item.Title)
         }
     }
 
@@ -442,7 +789,7 @@ try {
                 if ($kv.Count -ne 2) { throw "Not a valid working copy entry in the link: $item" }
                 $wcVersion = $kv[0].Trim().ToLowerInvariant()
                 $wcFolder = $kv[1].Trim().TrimEnd('\')
-                if ($wcVersion -notmatch '^(?:\d{2,5}|trunk)$') { throw "Not a valid version in the link: $wcVersion" }
+                if ($wcVersion -notmatch '^(?:\d{2,5}|trunk|upgrade)$') { throw "Not a valid version in the link: $wcVersion" }
                 if ($wcFolder -notmatch '^[A-Za-z]:\\[^"<>|*?\x00-\x1f]+$') { throw "Not a local folder path: $wcFolder" }
                 $wcs += [pscustomobject]@{ version = $wcVersion; path = $wcFolder }
             }

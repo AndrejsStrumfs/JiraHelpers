@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jira to SVN log
 // @namespace    svnlog-launcher
-// @version      1.15
+// @version      1.16
 // @description  Jira Cloud issue pages: "SVN log" (TortoiseSVN log filtered by the ticket key), "Commit" (TortoiseSVN commit dialog prefilled with "#KEY" + ticket title) for the working copy picked in a drop-down, and "Copy" (ticket key to the clipboard); the box can be dragged by the strip on its left and the working copy list is edited with the "..." button; updates come from GitHub (an "Update" link appears when a newer version exists); needs the svnlog: protocol from install.ps1
 // @match        https://vismahorizon.atlassian.net/*
 // @homepageURL  https://github.com/AndrejsStrumfs/JiraHelpers
@@ -21,13 +21,14 @@
   // browser, wins over this one and is not touched when this script is updated.
   // `path` must be a folder on a local drive inside an SVN working copy (a sub-folder is fine too);
   // remember the doubled backslashes. `label` is only what the drop-down shows.
-  // `version` is the release number of a branch working copy (685), the word 'trunk' for the trunk working copy,
-  // or '' for folders that are not merge targets or sources (upgrade, tools).
+  // `version` is the release number of a branch working copy (685), the word 'trunk' for a trunk working copy
+  // (any number of them), the word 'upgrade' for the upgrade scripts working copy (its VerNNN folders are the
+  // release branches there), or '' for folders that are not merge targets or sources (tools).
   const WORKING_COPIES = [
     { label: 'Source (trunk)', path: 'C:\\Projects\\FTG_SQL\\Source',     version: 'trunk' },
     { label: 'Source_690',     path: 'C:\\Projects\\FTG_SQL\\Source_690', version: '690' },
     { label: 'Source_685',     path: 'C:\\Projects\\FTG_SQL\\Source_685', version: '685' },
-    { label: 'upgrade',        path: 'C:\\Projects\\FTG_SQL\\upgrade',    version: '' },
+    { label: 'upgrade',        path: 'C:\\Projects\\FTG_SQL\\upgrade',    version: 'upgrade' },
     { label: 'tools',          path: 'C:\\Projects\\FTG_SQL\\tools',      version: '' },
   ];
   // ---------------------------------------------------------------------------------------------------
@@ -38,7 +39,7 @@
   const LIST_KEY = 'svnlog.workingCopyList';
   // Launcher version this script needs (svnlog.ps1 has $LauncherVersion). It is sent with every link; a launcher
   // that is older offers its user an update. Raise it together with $LauncherVersion when the launcher files change.
-  const NEEDS_LAUNCHER = 2;
+  const NEEDS_LAUNCHER = 3;
 
   // Issue key of the issue that is currently open: full issue page, or a board/backlog side panel.
   // Jira Cloud URL forms: /browse/HOR-1, /jira/software/c/projects/HOR/issues/HOR-1, ...?selectedIssue=HOR-1
@@ -79,7 +80,7 @@
   // The working copy list: the one saved with the "..." button (kept in this browser's localStorage for the Jira site),
   // otherwise the starting list at the top of the script.
   // `version` stays undefined for entries saved before the field existed; the editor then suggests it from the folder name.
-  const VERSION_RE = /^(?:\d{2,5}|trunk)$/;
+  const VERSION_RE = /^(?:\d{2,5}|trunk|upgrade)$/;
   function listEntry(w) {
     const e = { label: w.label, path: w.path };
     if (typeof w.version === 'string' && (w.version === '' || VERSION_RE.test(w.version))) e.version = w.version;
@@ -239,15 +240,16 @@
   // The launcher opens a window that shows the plan and asks before it changes anything; it never commits.
   const mergeBtn = document.createElement('a');
   mergeBtn.textContent = 'Merge';
-  mergeBtn.title = 'Merge this ticket from trunk into the release branches, from the release named in its Fix version upwards (a window shows the plan and asks first; nothing is committed)';
+  mergeBtn.title = 'Merge this ticket from trunk into the release branches (and its upgrade steps into the upgrade folders), from the release named in its Fix version upwards (a window shows the plan and asks first; nothing is committed)';
   mergeBtn.style.cssText = BUTTON_CSS + 'border-left:1px solid #c1c7d0;font-weight:600;';
   hover(mergeBtn);
   mergeBtn.onclick = async () => {
     const key = currentIssueKey();
     if (!key) return;
     const isBranch = (w) => /^\d+$/.test(w.version || '');
-    if (!workingCopies.some((w) => w.version === 'trunk') || !workingCopies.some(isBranch)) {
-      openEditor('Merge needs working copies with versions: one with the version trunk and the branches (like 685).');
+    const hasUpgrade = workingCopies.some((w) => w.version === 'upgrade');
+    if (!workingCopies.some((w) => w.version === 'trunk') || !(workingCopies.some(isBranch) || hasUpgrade)) {
+      openEditor('Merge needs working copies with versions: one with the version trunk, and the branches (like 685) or the upgrade folder (version upgrade).');
       return;
     }
     setBusy(mergeBtn, true);
@@ -262,11 +264,16 @@
       if (!/^\d{2,5}$/.test(answer.trim())) { showMessage('Not a release number: ' + answer.trim()); return; }
       from = parseInt(answer.trim(), 10);
     }
-    if (!workingCopies.some((w) => isBranch(w) && parseInt(w.version, 10) >= from)) {
+    if (!hasUpgrade && !workingCopies.some((w) => isBranch(w) && parseInt(w.version, 10) >= from)) {
       showMessage('No working copy with version ' + from + ' or higher. Set the versions with the "..." button.');
       return;
     }
-    const wcs = workingCopies.filter((w) => w.version).map((w) => w.version + '=' + w.path).join('|');
+    // Several working copies may be marked trunk; the one chosen in the drop-down (if it is one) goes first, and the
+    // launcher uses the first usable one as the source of the merge.
+    const withVersion = workingCopies.filter((w) => w.version);
+    const chosen = withVersion.findIndex((w) => w.version === 'trunk' && w.path === select.value);
+    if (chosen > 0) withVersion.unshift(withVersion.splice(chosen, 1)[0]);
+    const wcs = withVersion.map((w) => w.version + '=' + w.path).join('|');
     const parts = ['action=merge', 'from=' + from, 'wcs=' + encodeURIComponent(wcs)];
     if (info) {
       parts.push('status=' + encodeURIComponent(info.status), 'fix=' + encodeURIComponent(info.fix), 'title=' + encodeURIComponent(info.title));
@@ -445,13 +452,16 @@
     hint.textContent = 'A name (shown in the drop-down) and the folder of an SVN working copy on a local drive, e.g. D:\\Work\\Source. Kept in this browser.';
     hint.style.cssText = 'color:#5e6c84;margin-bottom:4px;';
     const hint2 = document.createElement('div');
-    hint2.textContent = 'Version: the release number of a branch (like 685), or the word trunk for the trunk working copy; leave it empty for folders that are not branches (upgrade, tools). It is suggested from a folder named Source_<number>, you can change it.';
+    hint2.textContent = 'Version: the release number of a branch (like 685), the word trunk for a trunk working copy (you can have several), the word upgrade for the upgrade scripts working copy; leave it empty for other folders (tools). It is suggested from a folder named Source_<number> or upgrade, you can change it.';
     hint2.style.cssText = 'color:#5e6c84;margin-bottom:10px;';
 
-    // Release number suggested from a folder named Source_<number>; '' when the name does not tell.
+    // Release number suggested from a folder named Source_<number>, or 'upgrade' for a folder named upgrade;
+    // '' when the name does not tell.
     function suggestVersion(path) {
-      const m = /(?:^|[\\/])Source_(\d+)(?:[\\/]|$)/i.exec(path.trim());
-      return m ? m[1] : '';
+      const p = path.trim();
+      const m = /(?:^|[\\/])Source_(\d+)(?:[\\/]|$)/i.exec(p);
+      if (m) return m[1];
+      return /(?:^|[\\/])upgrade[\\/]?$/i.test(p) ? 'upgrade' : '';
     }
 
     const rowsEl = document.createElement('div');
@@ -473,8 +483,8 @@
       const v = document.createElement('input');
       v.type = 'text';
       v.placeholder = 'Version';
-      v.maxLength = 5;
-      v.title = 'Release number of the branch (like 685), the word trunk for the trunk, or empty';
+      v.maxLength = 7;
+      v.title = 'Release number of the branch (like 685), the word trunk for a trunk (can be given to several), the word upgrade for the upgrade scripts, or empty';
       v.style.cssText = INPUT_CSS + 'flex:none;width:66px;';
       let auto = typeof version !== 'string';
       v.value = auto ? suggestVersion(path) : version;
@@ -541,11 +551,11 @@
         seen.add(path.toLowerCase());
         const version = inputs[2].value.trim().toLowerCase();
         if (version && !VERSION_RE.test(version)) {
-          error.textContent = 'Version must be a release number like 685, the word trunk, or empty: ' + version;
+          error.textContent = 'Version must be a release number like 685, the word trunk, the word upgrade, or empty: ' + version;
           inputs[2].focus();
           return;
         }
-        if (version && seenVersions.has(version)) {
+        if (version && version !== 'trunk' && seenVersions.has(version)) {
           error.textContent = 'Version ' + version + ' is given to two working copies; clear it on one of them.';
           inputs[2].focus();
           return;
