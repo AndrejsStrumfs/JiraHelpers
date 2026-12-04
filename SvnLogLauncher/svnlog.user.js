@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jira to SVN log
 // @namespace    svnlog-launcher
-// @version      1.14
+// @version      1.15
 // @description  Jira Cloud issue pages: "SVN log" (TortoiseSVN log filtered by the ticket key), "Commit" (TortoiseSVN commit dialog prefilled with "#KEY" + ticket title) for the working copy picked in a drop-down, and "Copy" (ticket key to the clipboard); the box can be dragged by the strip on its left and the working copy list is edited with the "..." button; updates come from GitHub (an "Update" link appears when a newer version exists); needs the svnlog: protocol from install.ps1
 // @match        https://vismahorizon.atlassian.net/*
 // @homepageURL  https://github.com/AndrejsStrumfs/JiraHelpers
@@ -629,7 +629,9 @@
       if (!v) { showMessage('Could not reach GitHub. Try again later.', 'error'); return; }
       try { localStorage.setItem(UPDATE_KEY, JSON.stringify({ t: Date.now(), v: v })); } catch (e) { /* ignore */ }
       showUpdate(v);
-      if (isNewer(v, OWN_VERSION)) showMessage('Newer version found: v' + v + '. Click the green button to update.', 'info');
+      const installed = readInstalled();
+      if (installed && isNewer(installed, OWN_VERSION)) showMessage('Version ' + installed + ' is already installed. Click Reload page.', 'info');
+      else if (isNewer(v, OWN_VERSION)) showMessage('Newer version found: v' + v + '. Click the green button to update.', 'info');
       else showMessage('Up to date (v' + OWN_VERSION + ').', 'ok');
     });
   };
@@ -651,7 +653,21 @@
   // installed the new one. So the first click opens the install page (default action of the link) and turns the button
   // into "Reload page"; the second click reloads once the user has pressed Update there.
   let awaitingReload = false;
+  let remoteVersion = '';
+
+  // Every page that loads runs the installed version and records it in the (shared) storage of this site. A tab that
+  // still runs an older version sees that, either at once (storage event) or when its button is clicked, and then only
+  // needs a reload: the button becomes "Reload page" instead of opening the install page again.
+  const INSTALLED_KEY = 'svnlog.installedVersion';
+  function readInstalled() {
+    try { return localStorage.getItem(INSTALLED_KEY) || ''; } catch (e) { return ''; }
+  }
+  if (OWN_VERSION) {
+    try { localStorage.setItem(INSTALLED_KEY, OWN_VERSION); } catch (e) { /* ignore */ }
+  }
+
   updateLink.onclick = (e) => {
+    if (!awaitingReload) renderUpdate();
     if (awaitingReload) { e.preventDefault(); location.reload(); return; }
     awaitingReload = true;
     updateLink.textContent = 'Reload page';
@@ -670,19 +686,34 @@
     return false;
   }
 
-  function showUpdate(remote) {
-    if (remote && OWN_VERSION && isNewer(remote, OWN_VERSION)) {
+  // Decides what the version line shows: "Reload page" when a newer version is already installed (another tab runs it),
+  // "Update to vX" when GitHub has a newer one, otherwise the "Check for update" link.
+  function renderUpdate() {
+    const installed = readInstalled();
+    let visible = true;
+    if (OWN_VERSION && installed && isNewer(installed, OWN_VERSION)) {
+      awaitingReload = true;
+      updateLink.textContent = 'Reload page';
+      updateLink.title = 'Version ' + installed + ' is already installed (this page still runs ' + OWN_VERSION + '). Reload the page to use it.';
+    } else if (OWN_VERSION && remoteVersion && isNewer(remoteVersion, OWN_VERSION)) {
       if (!awaitingReload) {   // after the click the button stays "Reload page"
-        updateLink.textContent = 'Update to v' + remote;
+        updateLink.textContent = 'Update to v' + remoteVersion;
         updateLink.title = 'A newer version is on GitHub (this one is v' + OWN_VERSION + '). Opens the install page of Tampermonkey; press Update there.';
       }
-      updateLink.style.display = 'inline-block';
-      checkBtn.style.display = 'none';
     } else {
-      updateLink.style.display = 'none';
-      checkBtn.style.display = '';
+      visible = false;
     }
+    updateLink.style.display = visible ? 'inline-block' : 'none';
+    checkBtn.style.display = visible ? 'none' : '';
   }
+
+  function showUpdate(remote) {
+    if (remote) remoteVersion = remote;
+    renderUpdate();
+  }
+
+  // Another tab installed or loaded a newer version: update this tab's button at once.
+  window.addEventListener('storage', (e) => { if (e.key === INSTALLED_KEY) renderUpdate(); });
 
   function fetchRemoteVersion(done) {
     if (typeof GM_xmlhttpRequest !== 'function') { done(null); return; }
