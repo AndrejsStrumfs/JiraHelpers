@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jira to SVN log
 // @namespace    svnlog-launcher
-// @version      1.13
+// @version      1.14
 // @description  Jira Cloud issue pages: "SVN log" (TortoiseSVN log filtered by the ticket key), "Commit" (TortoiseSVN commit dialog prefilled with "#KEY" + ticket title) for the working copy picked in a drop-down, and "Copy" (ticket key to the clipboard); the box can be dragged by the strip on its left and the working copy list is edited with the "..." button; updates come from GitHub (an "Update" link appears when a newer version exists); needs the svnlog: protocol from install.ps1
 // @match        https://vismahorizon.atlassian.net/*
 // @homepageURL  https://github.com/AndrejsStrumfs/JiraHelpers
@@ -160,9 +160,34 @@
   buttons.style.cssText = 'display:flex;';
   body.appendChild(buttons);
 
+  // The box never changes size: a button that waits for something (a Jira answer, GitHub) keeps its label and shows it by
+  // colour (light blue background and a slow pulse), a click result is a short colour flash, and messages come up in a
+  // separate small window (see showMessage below). hover() leaves a busy or flashing button alone.
+  const pulses = new WeakMap();
+  function setBusy(el, on, tint) {
+    if (on) {
+      el.dataset.busy = '1';
+      el.style.cursor = 'progress';
+      if (tint !== false) el.style.background = '#deebff';
+      if (el.animate && !pulses.has(el)) {
+        pulses.set(el, el.animate([{ opacity: 1 }, { opacity: 0.45 }, { opacity: 1 }], { duration: 900, iterations: Infinity }));
+      }
+    } else {
+      delete el.dataset.busy;
+      el.style.cursor = 'pointer';
+      if (tint !== false) el.style.background = '';
+      const a = pulses.get(el);
+      if (a) { a.cancel(); pulses.delete(el); }
+    }
+  }
+  function flash(el, ok) {
+    el.dataset.busy = '1';
+    el.style.background = ok ? '#e3fcef' : '#ffebe6';
+    setTimeout(() => { delete el.dataset.busy; el.style.background = ''; }, 1200);
+  }
   function hover(el) {
-    el.onmouseenter = () => { el.style.background = '#ebecf0'; };
-    el.onmouseleave = () => { el.style.background = ''; };
+    el.onmouseenter = () => { if (!el.dataset.busy) el.style.background = '#ebecf0'; };
+    el.onmouseleave = () => { if (!el.dataset.busy) el.style.background = ''; };
   }
 
   // "SVN log": a real link, its href is kept up to date by refresh().
@@ -185,9 +210,9 @@
     const key = currentIssueKey();
     if (!key) return;
     if (!select.value) { openEditor(); return; }
-    commitBtn.textContent = 'Commit...';
+    setBusy(commitBtn, true);
     let title = '';
-    try { title = await ticketTitle(key); } finally { commitBtn.textContent = 'Commit'; }
+    try { title = await ticketTitle(key); } finally { setBusy(commitBtn, false); }
     location.href = launchUrl(key, { action: 'commit', title: title });
   };
   buttons.appendChild(commitBtn);
@@ -222,14 +247,13 @@
     if (!key) return;
     const isBranch = (w) => /^\d+$/.test(w.version || '');
     if (!workingCopies.some((w) => w.version === 'trunk') || !workingCopies.some(isBranch)) {
-      showMessage('Merge needs working copies with versions: one with the version trunk and the branches (like 685). Set them with the "..." button.');
-      openEditor();
+      openEditor('Merge needs working copies with versions: one with the version trunk and the branches (like 685).');
       return;
     }
-    mergeBtn.textContent = 'Merge...';
+    setBusy(mergeBtn, true);
     let info = null;
     try { info = await ticketMergeInfo(key); } catch (e) { console.warn('svnlog: could not read the ticket from Jira', e); }
-    mergeBtn.textContent = 'Merge';
+    setBusy(mergeBtn, false);
     let from = info ? info.from : 0;
     if (!from) {
       const why = info ? 'No release number found in the Fix versions' + (info.fix ? ' (' + info.fix + ')' : '') : 'Could not read the ticket from Jira';
@@ -277,23 +301,50 @@
         ta.remove();
       } catch (e2) { console.warn('svnlog: could not copy to the clipboard', e2); }
     }
-    copyBtn.textContent = ok ? 'Copied' : 'Failed';
-    setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1200);
+    flash(copyBtn, ok);
+    showMessage(ok ? 'Copied ' + key : 'Could not copy ' + key + ' to the clipboard.', ok ? 'ok' : 'error');
   };
   buttons.appendChild(copyBtn);
 
-  // A short message line under the buttons (e.g. "Merge needs ..."); it hides itself after a while.
-  const msgRow = document.createElement('div');
-  msgRow.style.cssText =
-    'display:none;width:0;min-width:100%;box-sizing:border-box;padding:5px 8px;border-top:1px solid #c1c7d0;' +
-    'font-size:11px;line-height:1.35;color:#bf2600;background:#ffebe6;';
-  body.appendChild(msgRow);
-  let msgTimer = 0;
-  function showMessage(text) {
-    msgRow.textContent = text;
-    msgRow.style.display = 'block';
-    clearTimeout(msgTimer);
-    msgTimer = setTimeout(() => { msgRow.style.display = 'none'; }, 12000);
+  // Messages (errors, results) come up in a small separate window just above the box, or below it when the box sits at
+  // the top of the page, so the box itself never changes size. Click it to dismiss; it goes away by itself too.
+  const TOAST_BASE =
+    'position:fixed;z-index:2147483000;box-sizing:border-box;max-width:min(320px,90vw);padding:8px 10px;' +
+    'font:12px/1.4 -apple-system,Segoe UI,Arial,sans-serif;border:1px solid;border-radius:4px;' +
+    'box-shadow:0 2px 8px rgba(9,30,66,.35);cursor:pointer;';
+  const TOAST_COLORS = {
+    error: 'color:#bf2600;background:#ffebe6;border-color:#ff8f73;',
+    ok: 'color:#006644;background:#e3fcef;border-color:#79f2c0;',
+    info: 'color:#0747a6;background:#deebff;border-color:#b3d4ff;',
+  };
+  const TOAST_MS = { error: 12000, ok: 2500, info: 8000 };
+  const toast = document.createElement('div');
+  toast.style.cssText = TOAST_BASE + 'display:none;';
+  document.body.appendChild(toast);
+  let toastTimer = 0;
+  function hideToast() { toast.style.display = 'none'; }
+  toast.onclick = hideToast;
+  function placeToast() {
+    if (toast.style.display === 'none') return;
+    const r = box.getBoundingClientRect();
+    const vw = document.documentElement.clientWidth;
+    const vh = document.documentElement.clientHeight;
+    toast.style.left = Math.max(8, Math.min(r.left, vw - toast.offsetWidth - 8)) + 'px';
+    if (r.top > toast.offsetHeight + 16) {
+      toast.style.top = 'auto';
+      toast.style.bottom = (vh - r.top + 6) + 'px';
+    } else {
+      toast.style.bottom = 'auto';
+      toast.style.top = (r.bottom + 6) + 'px';
+    }
+  }
+  function showMessage(text, kind) {
+    const k = TOAST_COLORS[kind] ? kind : 'error';
+    toast.textContent = text;
+    toast.style.cssText = TOAST_BASE + TOAST_COLORS[k] + 'display:block;';
+    placeToast();
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(hideToast, TOAST_MS[k]);
   }
 
   // Working copy drop-down (with the "..." button that edits the list), below the buttons.
@@ -372,7 +423,7 @@
     return b;
   }
 
-  function openEditor() {
+  function openEditor(note) {
     if (document.getElementById('svnlog-editor')) return;
 
     // A modal <dialog> (top layer) instead of a plain div: Jira's own modal windows (an issue opened from a board)
@@ -447,6 +498,7 @@
 
     const error = document.createElement('div');
     error.style.cssText = 'color:#bf2600;min-height:16px;margin:2px 0 8px;';
+    if (typeof note === 'string') error.textContent = note;
 
     const bar = document.createElement('div');
     bar.style.cssText = 'display:flex;gap:6px;align-items:center;';
@@ -550,7 +602,7 @@
   // Small line under the drop-down: the installed version and a link that asks GitHub right now (no 6-hour wait).
   const verRow = document.createElement('div');
   verRow.style.cssText =
-    'display:none;justify-content:space-between;align-items:center;gap:10px;padding:4px 8px 5px;' +
+    'display:none;justify-content:space-between;align-items:center;gap:10px;box-sizing:border-box;height:26px;padding:0 8px;' +
     'border-top:1px solid #c1c7d0;font-size:11px;color:#5e6c84;';
   const verText = document.createElement('span');
   verText.textContent = 'v' + OWN_VERSION;
@@ -570,18 +622,15 @@
   checkBtn.onclick = () => {
     if (checking) return;
     checking = true;
-    checkBtn.textContent = 'Checking...';
+    setBusy(checkBtn, true, false);
     fetchRemoteVersion((v) => {
-      let msg;
-      if (!v) {
-        msg = 'Check failed, try again';
-      } else {
-        try { localStorage.setItem(UPDATE_KEY, JSON.stringify({ t: Date.now(), v: v })); } catch (e) { /* ignore */ }
-        showUpdate(v);
-        msg = isNewer(v, OWN_VERSION) ? 'Newer version found' : 'Up to date';
-      }
-      checkBtn.textContent = msg;
-      setTimeout(() => { checkBtn.textContent = CHECK_TEXT; checking = false; }, 3000);
+      setBusy(checkBtn, false, false);
+      checking = false;
+      if (!v) { showMessage('Could not reach GitHub. Try again later.', 'error'); return; }
+      try { localStorage.setItem(UPDATE_KEY, JSON.stringify({ t: Date.now(), v: v })); } catch (e) { /* ignore */ }
+      showUpdate(v);
+      if (isNewer(v, OWN_VERSION)) showMessage('Newer version found: v' + v + '. Click the green button to update.', 'info');
+      else showMessage('Up to date (v' + OWN_VERSION + ').', 'ok');
     });
   };
 
@@ -589,20 +638,14 @@
   updateLink.href = UPDATE_URL;
   updateLink.target = '_blank';
   updateLink.rel = 'noopener';
-  // A solid green button inside a pale green strip, so it reads as something to press.
+  // A solid green pill on the version line; it replaces "Check for update" while a newer version exists, so it reads as
+  // something to press and the box keeps its size.
   updateLink.style.cssText =
-    'display:block;padding:7px 10px;border-radius:3px;text-align:center;font-weight:600;white-space:nowrap;' +
+    'display:none;padding:2px 9px;border-radius:10px;font-weight:600;font-size:11px;line-height:1.3;white-space:nowrap;' +
     'color:#fff;background:#00875a;text-decoration:none;cursor:pointer;';
   updateLink.onmouseenter = () => { updateLink.style.background = '#006644'; };
   updateLink.onmouseleave = () => { updateLink.style.background = '#00875a'; };
-  const updateRow = document.createElement('div');
-  updateRow.style.cssText = 'display:none;padding:6px;border-top:1px solid #c1c7d0;background:#e3fcef;';
-  const updateHint = document.createElement('div');
-  updateHint.textContent = 'Press Update in the new tab, then reload this page.';
-  updateHint.style.cssText = 'display:none;margin-top:5px;font-size:11px;line-height:1.3;color:#006644;text-align:center;';
-  updateRow.appendChild(updateLink);
-  updateRow.appendChild(updateHint);
-  body.appendChild(updateRow);
+  verRow.appendChild(updateLink);
 
   // The page keeps running the old script until it is reloaded, and this script cannot see when Tampermonkey has
   // installed the new one. So the first click opens the install page (default action of the link) and turns the button
@@ -613,7 +656,7 @@
     awaitingReload = true;
     updateLink.textContent = 'Reload page';
     updateLink.title = 'Click after you pressed Update in the Tampermonkey tab: reloads this page so the new version runs.';
-    updateHint.style.display = 'block';
+    showMessage('Press Update in the Tampermonkey tab that opened, then click Reload page here.', 'info');
   };
 
   function isNewer(remote, own) {
@@ -633,9 +676,11 @@
         updateLink.textContent = 'Update to v' + remote;
         updateLink.title = 'A newer version is on GitHub (this one is v' + OWN_VERSION + '). Opens the install page of Tampermonkey; press Update there.';
       }
-      updateRow.style.display = 'block';
+      updateLink.style.display = 'inline-block';
+      checkBtn.style.display = 'none';
     } else {
-      updateRow.style.display = 'none';
+      updateLink.style.display = 'none';
+      checkBtn.style.display = '';
     }
   }
 
@@ -684,12 +729,14 @@
       box.style.left = '12px';
       box.style.top = 'auto';
       box.style.bottom = '12px';
+      placeToast();
       return;
     }
     const p = clamp(pos);
     box.style.left = p.x + 'px';
     box.style.top = p.y + 'px';
     box.style.bottom = 'auto';
+    placeToast();
   }
 
   grip.onpointerdown = (e) => {
