@@ -27,6 +27,8 @@ Jira page --(link svnlog:HOR-181966)--> Windows --> svnlog.ps1 --> TortoiseProc 
 
 ## Install
 
+A step-by-step guide in Latvian, with screenshots: <https://github.com/AndrejsStrumfs/JiraHelpers/blob/main/SvnLogLauncher/INSTALL.lv.md>
+
 1. Download the first-install package from GitHub: <https://github.com/AndrejsStrumfs/JiraHelpers/releases/latest/download/SvnLogLauncher.zip> and extract it; `setup.cmd` is in the extracted folder. If Windows shows a SmartScreen warning for `setup.cmd`, choose More info > Run anyway, or right-click the zip > Properties > Unblock before extracting.
    Instead of the package you can take the whole repository, <https://github.com/AndrejsStrumfs/JiraHelpers> (Code > Download ZIP, or `git clone`); the launcher is then in its `SvnLogLauncher` folder.
    You need TortoiseSVN and Chrome with the Tampermonkey extension (switch on "Allow user scripts" in the extension's details page).
