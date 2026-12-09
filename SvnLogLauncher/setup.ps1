@@ -79,6 +79,7 @@ if ($FromGitHub) {
 # Files from a downloaded zip carry a "from the internet" mark; remove it so nothing asks for confirmation.
 Get-ChildItem -LiteralPath $appDir -File | Unblock-File
 Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'SvnLogLauncher\update-declined.txt') -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'SvnLogLauncher\update-failed.txt') -Force -ErrorAction SilentlyContinue
 Write-Host "Launcher files are in: $appDir"
 
 # --- 3. Register the svnlog: protocol ----------------------------------------------------------------
@@ -110,4 +111,4 @@ Write-Host '  2. Open a ticket on https://vismahorizon.atlassian.net and click "
 Write-Host '     When Chrome asks to open the app, tick "Always allow".'
 Write-Host '     Your working copies: click the small "..." button next to the drop-down to add, edit or remove them.'
 Write-Host ''
-Write-Host 'Later launcher updates: the Jira script offers them by itself, or run update.cmd in the folder above.'
+Write-Host 'Later launcher updates happen by themselves on the next click in Jira (or run update.cmd in the folder above).'

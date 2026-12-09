@@ -20,7 +20,10 @@
                                           confirmation first and never commits (see Invoke-MergeJob below)
   path= is required for log and commit; the Tampermonkey userscript always sends it.
   lv=<n> (also sent by the userscript) is the launcher version the script needs. When it is higher than $LauncherVersion
-  below, the user is asked whether to update the launcher now (update.cmd downloads the new files from GitHub).
+  below, an installed launcher (running from %LOCALAPPDATA%\SvnLogLauncher\app) updates itself without asking: it runs
+  setup.ps1 -FromGitHub hidden and then starts the new svnlog.ps1 with the same link. Any other copy (a development folder)
+  asks first and starts update.cmd. A failed silent update is logged, the click is handled by the current launcher and the
+  next attempt waits an hour. Launchers older than version 5 always ask.
   The title is only ever written into a message file for TortoiseSVN, it never reaches a command line.
   -DryRun prints the TortoiseProc command line (and the commit message) instead of launching it. For action=merge it runs
   the read-only part (finds the ticket's commits and what is still to merge) in the current window and stops before any change.
@@ -36,8 +39,9 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # Version of this launcher. Raise it, together with NEEDS_LAUNCHER in svnlog.user.js, whenever the launcher files
-# (svnlog.ps1 and friends) change in a way that colleagues must get; they are then offered the update on their next click.
-$LauncherVersion = 4
+# (svnlog.ps1 and friends) change in a way that colleagues must get; from version 5 on the installed launcher then updates
+# itself silently on the next click (older launchers ask first).
+$LauncherVersion = 5
 
 function Write-Log([string]$Message) {
     try {
@@ -55,6 +59,45 @@ function Show-Error([string]$Message) {
     if ($DryRun) { Write-Host "ERROR: $Message"; return }
     Add-Type -AssemblyName System.Windows.Forms
     [void][System.Windows.Forms.MessageBox]::Show($Message, 'svnlog', 'OK', 'Error')
+}
+
+# Silent launcher update, used only when this launcher runs from the installed app folder (a development copy elsewhere is
+# never replaced): setup.ps1 -FromGitHub downloads and checks the new files, replaces the installed ones and registers the
+# protocol again; then the new svnlog.ps1 is started with the same link, so the click that asked for the update is not lost.
+# Returns $true when the new launcher has been started (the caller then stops). On any failure it returns $false, the reason
+# goes to the log, the click is handled by the current launcher and the next attempt waits an hour.
+function Update-LauncherSilently([int]$Needed, [string]$Uri) {
+    $dir = Join-Path $env:LOCALAPPDATA 'SvnLogLauncher'
+    $backoff = Join-Path $dir 'update-failed.txt'
+    $setup = Join-Path $PSScriptRoot 'setup.ps1'
+    $launcher = Join-Path $PSScriptRoot 'svnlog.ps1'
+    try {
+        if (-not (Test-Path -LiteralPath $setup)) { throw 'setup.ps1 was not found next to the launcher' }
+        if ($Uri -match '["\x00-\x1f]') { throw 'the link contains characters that cannot be passed on' }
+        if (Test-Path -LiteralPath $backoff) {
+            $parts = (Get-Content -LiteralPath $backoff -Raw).Trim().Split('|')
+            $until = [long]0
+            if ($parts.Count -eq 2 -and $parts[0] -eq [string]$Needed -and [long]::TryParse($parts[1], [ref]$until) -and $until -gt [datetime]::UtcNow.Ticks) { return $false }
+        }
+        Write-Log "Silent launcher update: needed v$Needed, this is v$LauncherVersion"
+        $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $setup), '-FromGitHub') -WindowStyle Hidden -Wait -PassThru
+        if ($p.ExitCode -ne 0) { throw "setup.ps1 -FromGitHub failed (exit code $($p.ExitCode))" }
+        $line = Select-String -LiteralPath $launcher -Pattern '^\$LauncherVersion\s*=\s*(\d+)' | Select-Object -First 1
+        $newVersion = 0
+        if ($line) { $newVersion = [int]$line.Matches[0].Groups[1].Value }
+        if ($newVersion -le $LauncherVersion) { throw "the update brought version $newVersion, this is $LauncherVersion" }
+        Remove-Item -LiteralPath $backoff -Force -ErrorAction SilentlyContinue
+        Write-Log "Launcher updated to v$newVersion, starting it with the same link"
+        Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $launcher), ('"{0}"' -f $Uri)) -WindowStyle Hidden
+        return $true
+    } catch {
+        Write-Log "Silent launcher update failed, carrying on with v${LauncherVersion}: $($_.Exception.Message)"
+        try {
+            if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
+            [IO.File]::WriteAllText($backoff, ('{0}|{1}' -f $Needed, (Get-Date).AddHours(1).ToUniversalTime().Ticks))
+        } catch { }
+        return $false
+    }
 }
 
 # Asks whether to update the launcher now. Returns $true when the update was started (the caller then stops,
@@ -827,7 +870,16 @@ try {
     # The userscript says which launcher version it needs (lv=); offer the update when this launcher is older.
     $needed = 0
     if ($params.ContainsKey('lv') -and [int]::TryParse($params['lv'], [ref]$needed) -and $needed -gt $LauncherVersion) {
-        if (Request-LauncherUpdate $needed) { Write-Log "Launcher update started (needed v$needed, this is v$LauncherVersion)"; exit 0 }
+        # Installed launcher (app folder): update silently and carry out this click with the new launcher.
+        # Any other copy (a development folder): ask, as before.
+        $appDir = Join-Path $env:LOCALAPPDATA 'SvnLogLauncher\app'
+        $inApp = (Test-Path -LiteralPath $appDir) -and ((Resolve-Path -LiteralPath $PSScriptRoot).Path.TrimEnd('\') -ieq (Resolve-Path -LiteralPath $appDir).Path.TrimEnd('\'))
+        if ($inApp -and -not $DryRun) {
+            if (Update-LauncherSilently $needed $Uri.Trim()) { exit 0 }
+        } elseif (Request-LauncherUpdate $needed) {
+            Write-Log "Launcher update started (needed v$needed, this is v$LauncherVersion)"
+            exit 0
+        }
     }
 
     if ($action -eq 'merge') {
