@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jira to SVN log
 // @namespace    svnlog-launcher
-// @version      1.16
+// @version      1.17
 // @description  Jira Cloud issue pages: "SVN log" (TortoiseSVN log filtered by the ticket key), "Commit" (TortoiseSVN commit dialog prefilled with "#KEY" + ticket title) for the working copy picked in a drop-down, and "Copy" (ticket key to the clipboard); the box can be dragged by the strip on its left and the working copy list is edited with the "..." button; updates come from GitHub (an "Update" link appears when a newer version exists); needs the svnlog: protocol from install.ps1
 // @match        https://vismahorizon.atlassian.net/*
 // @homepageURL  https://github.com/AndrejsStrumfs/JiraHelpers
@@ -25,11 +25,11 @@
   // (any number of them), the word 'upgrade' for the upgrade scripts working copy (its VerNNN folders are the
   // release branches there), or '' for folders that are not merge targets or sources (tools).
   const WORKING_COPIES = [
-    { label: 'Source (trunk)', path: 'C:\\Projects\\FTG_SQL\\Source',     version: 'trunk' },
-    { label: 'Source_690',     path: 'C:\\Projects\\FTG_SQL\\Source_690', version: '690' },
-    { label: 'Source_685',     path: 'C:\\Projects\\FTG_SQL\\Source_685', version: '685' },
-    { label: 'upgrade',        path: 'C:\\Projects\\FTG_SQL\\upgrade',    version: 'upgrade' },
-    { label: 'tools',          path: 'C:\\Projects\\FTG_SQL\\tools',      version: '' },
+    { label: 'Source (trunk)', path: 'C:\\Projects\\FTG_SQL\\Source', version: 'trunk' },
+    { label: 'Source_690', path: 'C:\\Projects\\FTG_SQL\\Source_690', version: '690' },
+    { label: 'Source_685', path: 'C:\\Projects\\FTG_SQL\\Source_685', version: '685' },
+    { label: 'upgrade', path: 'C:\\Projects\\FTG_SQL\\upgrade', version: 'upgrade' },
+    { label: 'tools', path: 'C:\\Projects\\FTG_SQL\\tools', version: '' },
   ];
   // ---------------------------------------------------------------------------------------------------
 
@@ -39,7 +39,7 @@
   const LIST_KEY = 'svnlog.workingCopyList';
   // Launcher version this script needs (svnlog.ps1 has $LauncherVersion). It is sent with every link; a launcher
   // that is older offers its user an update. Raise it together with $LauncherVersion when the launcher files change.
-  const NEEDS_LAUNCHER = 3;
+  const NEEDS_LAUNCHER = 4;
 
   // Issue key of the issue that is currently open: full issue page, or a board/backlog side panel.
   // Jira Cloud URL forms: /browse/HOR-1, /jira/software/c/projects/HOR/issues/HOR-1, ...?selectedIssue=HOR-1
@@ -204,7 +204,7 @@
   // "Commit": TortoiseSVN commit dialog with the message  "#KEY" + new line + ticket title.
   const commitBtn = document.createElement('a');
   commitBtn.textContent = 'Commit';
-  commitBtn.title = 'Open the TortoiseSVN commit dialog of the selected working copy with the message "#KEY" and the ticket title';
+  commitBtn.title = 'Open the TortoiseSVN commit dialog of the selected working copy with the message "#KEY" and the ticket title; build output and Delphi-rewritten files (.dproj, .res, ...) are listed unchecked';
   commitBtn.style.cssText = BUTTON_CSS + 'border-left:1px solid #c1c7d0;font-weight:600;';
   hover(commitBtn);
   commitBtn.onclick = async () => {
@@ -413,7 +413,7 @@
   // ---- Working copy editor --------------------------------------------------------------------------
   // The "..." button opens a dialog to add, edit and remove entries. Saving stores the list in this browser
   // (localStorage), so it survives updates of this script. Cancel or Esc discards the changes.
-  const PATH_RE = /^[A-Za-z]:\\[^"<>|*?\x00-\x1f]+$/;   // same rule as the launcher: a folder on a local drive
+  const PATH_RE = /^[A-Za-z]:\\[^"<>|*?\x00-\x1f]+$/; // same rule as the launcher: a folder on a local drive
   const FONT = '-apple-system,Segoe UI,Arial,sans-serif';
   const INPUT_CSS =
     'box-sizing:border-box;padding:4px 6px;font:12px ' + FONT + ';color:#172b4d;background:#fff;' +
@@ -537,7 +537,7 @@
         const inputs = row.querySelectorAll('input');
         const path = inputs[1].value.trim().replace(/\//g, '\\').replace(/\\+$/, '');
         let label = inputs[0].value.trim();
-        if (!path && !label) continue;   // a blank row is just ignored
+        if (!path && !label) continue; // a blank row is just ignored
         if (!PATH_RE.test(path)) {
           error.textContent = 'Not a folder on a local drive (like D:\\Work\\Source): ' + (path || '(empty)');
           inputs[1].focus();
@@ -577,7 +577,7 @@
     saveBtn.onclick = save;
 
     dlg.addEventListener('keydown', (e) => {
-      e.stopPropagation();   // keep Jira's keyboard shortcuts away from the editor
+      e.stopPropagation(); // keep Jira's keyboard shortcuts away from the editor
       if (e.key === 'Escape') close();
       else if (e.key === 'Enter' && e.target.tagName === 'INPUT') save();
     });
@@ -706,7 +706,7 @@
       updateLink.textContent = 'Reload page';
       updateLink.title = 'Version ' + installed + ' is already installed (this page still runs ' + OWN_VERSION + '). Reload the page to use it.';
     } else if (OWN_VERSION && remoteVersion && isNewer(remoteVersion, OWN_VERSION)) {
-      if (!awaitingReload) {   // after the click the button stays "Reload page"
+      if (!awaitingReload) { // after the click the button stays "Reload page"
         updateLink.textContent = 'Update to v' + remoteVersion;
         updateLink.title = 'A newer version is on GitHub (this one is v' + OWN_VERSION + '). Opens the install page of Tampermonkey; press Update there.';
       }
@@ -791,7 +791,7 @@
     if (!drag) return;
     const dx = e.clientX - drag.sx;
     const dy = e.clientY - drag.sy;
-    if (!drag.moved && Math.hypot(dx, dy) < 3) return;   // a plain click or double-click is not a move
+    if (!drag.moved && Math.hypot(dx, dy) < 3) return; // a plain click or double-click is not a move
     if (!drag.moved) { drag.moved = true; grip.style.cursor = 'grabbing'; }
     pos = clamp({ x: drag.bx + dx, y: drag.by + dy });
     place();
