@@ -5,7 +5,7 @@
 .DESCRIPTION
   Accepted link forms (the key is validated strictly, nothing else from the link reaches a command line):
     svnlog:HOR-181966?path=<url-encoded local folder>
-                                       -> log window of that folder (the userscript's working copy list); it must be a
+                                       -> log window of that folder, fetching $LogLimit messages at once (the userscript's working copy list); it must be a
                                           folder on a local drive inside an SVN working copy, otherwise it is refused
     svnlog:HOR-181966?action=commit&path=<url-encoded local folder>&title=<url-encoded ticket title>
                                        -> commit window of that folder with the message "#HOR-181966" + new line + title; changed
@@ -41,7 +41,12 @@ $ErrorActionPreference = 'Stop'
 # Version of this launcher. Raise it, together with NEEDS_LAUNCHER in svnlog.user.js, whenever the launcher files
 # (svnlog.ps1 and friends) change in a way that colleagues must get; from version 5 on the installed launcher then updates
 # itself silently on the next click (older launchers ask first).
-$LauncherVersion = 5
+$LauncherVersion = 6
+
+# How many log messages the SVN log window fetches at once (TortoiseSVN's own default is 100, and the filter only looks at
+# what has been fetched, so an older commit showed an empty list until "Next 100" had been pressed several times).
+# 1000 reaches back about five months of trunk; fetched messages are cached by TortoiseSVN. Change the number here.
+$LogLimit = 1000
 
 function Write-Log([string]$Message) {
     try {
@@ -982,7 +987,7 @@ try {
         # The log window's filter box then shows the regex (\bHOR-181966\b), not just the key.
         # For a plain-text filter use '/findtext' with $key as the filter instead (prefix matches then).
         $filter = '\b' + $key + '\b'
-        $tpArgs = '/command:log /path:"{0}" /findstring:"{1}" /findregex /findtype:1' -f $wcPath, $filter
+        $tpArgs = '/command:log /path:"{0}" /findstring:"{1}" /findregex /findtype:1 /limit:{2}' -f $wcPath, $filter, $LogLimit
     }
 
     Write-Log "Launch: $tp $tpArgs"

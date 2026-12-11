@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jira to SVN log
 // @namespace    svnlog-launcher
-// @version      1.18
+// @version      1.19
 // @description  Jira Cloud issue pages: "SVN log" (TortoiseSVN log filtered by the ticket key), "Commit" (TortoiseSVN commit dialog prefilled with "#KEY" + ticket title) for the working copy picked in a drop-down, and "Copy" (ticket key to the clipboard); the box can be dragged by the strip on its left and the working copy list is edited with the "..." button; updates come from GitHub (an "Update" link appears when a newer version exists); needs the svnlog: protocol from install.ps1
 // @match        https://vismahorizon.atlassian.net/*
 // @homepageURL  https://github.com/AndrejsStrumfs/JiraHelpers
@@ -39,7 +39,7 @@
   const LIST_KEY = 'svnlog.workingCopyList';
   // Launcher version this script needs (svnlog.ps1 has $LauncherVersion). It is sent with every link; a launcher
   // that is older offers its user an update. Raise it together with $LauncherVersion when the launcher files change.
-  const NEEDS_LAUNCHER = 5;
+  const NEEDS_LAUNCHER = 6;
 
   // Issue key of the issue that is currently open: full issue page, or a board/backlog side panel.
   // Jira Cloud URL forms: /browse/HOR-1, /jira/software/c/projects/HOR/issues/HOR-1, ...?selectedIssue=HOR-1
